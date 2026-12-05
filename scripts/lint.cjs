@@ -52,8 +52,14 @@ function main() {
   console.log('[lint] Checking runtime logging and secret hygiene...');
   const consoleViolations = [];
   const secretViolations = [];
-  const secretRegex =
-    /(SUPABASE_SERVICE_ROLE_KEY\s*=\s*eyJ|postgres(?:\+ssl)?:\/\/[^/\s:@]+:[^@\s]+@|xox[baprs]-|sk-ant-)/;
+  const secretRegex = new RegExp(
+    [
+      ['SUPABASE_SERVICE_ROLE_KEY', '\\s*=\\s*', 'eyJ'].join(''),
+      'postgres(?:ql)?(?:\\+ssl)?:\\/\\/[^/\\s:@]+:[^@\\s]+@',
+      ['xox', '[baprs]-'].join(''),
+      ['sk', '-ant-'].join(''),
+    ].join('|'),
+  );
 
   for (const dir of [path.join(ROOT, 'src', 'routes'), path.join(ROOT, 'src', 'services'), path.join(ROOT, 'src', 'controllers')]) {
     for (const file of walkTs(dir)) {

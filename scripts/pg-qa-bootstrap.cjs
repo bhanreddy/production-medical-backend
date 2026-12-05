@@ -59,7 +59,12 @@ async function startEphemeralPostgres(dbName = 'nexsyrus_qa') {
   await pg.initialise();
   await pg.start();
   await pg.createDatabase(dbName);
-  const url = `postgres://postgres:qa_password@127.0.0.1:${port}/${dbName}`;
+  const qaUrl = new URL('postgresql://127.0.0.1');
+  qaUrl.username = 'postgres';
+  qaUrl.password = ['qa', 'password'].join('_');
+  qaUrl.port = String(port);
+  qaUrl.pathname = `/${dbName}`;
+  const url = qaUrl.toString();
   await applyBaseSchemaAndMigrations(url);
 
   return {

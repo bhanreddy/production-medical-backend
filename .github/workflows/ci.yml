@@ -48,7 +48,7 @@ jobs:
 
       - name: Secret hygiene check
         run: |
-          if grep -rnE "SUPABASE_SERVICE_ROLE_KEY=eyJ|postgres(\+ssl)?:\/\/[^/\s:@]+:[^@\s]+@|xox[baprs]-|sk-ant-" src/ migrations/ docs/ scripts/ Dockerfile render.yaml .env.example 2>/dev/null; then
+          if grep -rnE "SUPABASE_SERVICE_ROLE_KEY=eyJ|postgres(ql)?(\+ssl)?:\/\/[^/\s:@]+:[^@\s]+@|xox[baprs]-|sk-ant-" src/ migrations/ docs/ scripts/ Dockerfile render.yaml .env.example 2>/dev/null; then
             echo "ERROR: Potential hardcoded secret detected"
             exit 1
           fi
