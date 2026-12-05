@@ -1,18 +1,15 @@
-import { localDb } from '../../local-db';
-import { localMutate } from '../../lib/localMutate';
-import { Money } from '../../lib/money';
 import { v4 as uuidv4 } from 'uuid';
-import {
-  SupplierScheme,
-  SupplierSchemeType,
-} from '../../domain/commercialTypes';
+import { AppError } from '../../lib/appError';
+import { Money } from '../../lib/money';
+import { dbMutate, dbQuery, dbQueryOne } from '../../lib/repo';
+import { SupplierScheme } from '../../domain/commercialTypes';
 
 export interface ApplySupplierSchemeParams {
   organizationId: string;
   supplierId?: string | null;
   medicineId: string;
   billedQuantity: number;
-  purchasePrice: number; // in Rupees
+  purchasePrice: number;
   requestedDiscountPct?: number;
   asOfDate?: Date;
 }
@@ -34,9 +31,9 @@ export interface SupplierSchemeResult {
 
 export class SupplierSchemeEngine {
   /**
-   * Evaluates active supplier schemes for an inward purchase line and calculates effective acquisition cost
+   * Evaluates active supplier schemes prioritizing exact supplier+medicine matches before wildcard fallbacks.
    */
-  static evaluateInwardScheme(params: ApplySupplierSchemeParams): SupplierSchemeResult {
+  static async evaluateInwardScheme(params: ApplySupplierSchemeParams): Promise<SupplierSchemeResult> {
     const {
       organizationId,
       supplierId,
@@ -48,35 +45,41 @@ export class SupplierSchemeEngine {
     } = params;
 
     const nowIso = asOfDate.toISOString();
-
-    // 1. Fetch active supplier scheme matching supplier and product
     let schemeRow: any = null;
 
     if (supplierId) {
-      schemeRow = localDb
-        .prepare(
-          `SELECT * FROM supplier_schemes
-           WHERE (organization_id = ?)
-             AND (supplier_id = ? OR supplier_id = ? OR supplier_id IS NULL)
-             AND (medicine_id = ? OR medicine_id = ? OR medicine_id IS NULL)
-             AND status = 'ACTIVE' AND _deleted = 0
-             AND (start_at IS NULL OR start_at <= ?)
-             AND (end_at IS NULL OR end_at >= ?)
-           ORDER BY priority DESC, created_at DESC LIMIT 1`
-        )
-        .get(organizationId, supplierId, supplierId, medicineId, medicineId, nowIso, nowIso);
+      schemeRow = await dbQueryOne<any>(
+        `SELECT * FROM supplier_schemes
+         WHERE organization_id = ?
+           AND (supplier_id = ? OR supplier_id IS NULL)
+           AND (medicine_id = ? OR medicine_id IS NULL)
+           AND status = 'ACTIVE' AND _deleted = 0
+           AND (start_at IS NULL OR start_at <= ?)
+           AND (end_at IS NULL OR end_at >= ?)
+         ORDER BY
+           CASE WHEN supplier_id = ? THEN 0 ELSE 1 END ASC,
+           CASE WHEN medicine_id = ? THEN 0 ELSE 1 END ASC,
+           priority DESC,
+           created_at DESC
+         LIMIT 1`,
+        [organizationId, supplierId, medicineId, nowIso, nowIso, supplierId, medicineId],
+      );
     } else {
-      schemeRow = localDb
-        .prepare(
-          `SELECT * FROM supplier_schemes
-           WHERE (organization_id = ?)
-             AND (medicine_id = ? OR medicine_id = ? OR medicine_id IS NULL)
-             AND status = 'ACTIVE' AND _deleted = 0
-             AND (start_at IS NULL OR start_at <= ?)
-             AND (end_at IS NULL OR end_at >= ?)
-           ORDER BY priority DESC, created_at DESC LIMIT 1`
-        )
-        .get(organizationId, medicineId, medicineId, nowIso, nowIso);
+      schemeRow = await dbQueryOne<any>(
+        `SELECT * FROM supplier_schemes
+         WHERE organization_id = ?
+           AND supplier_id IS NULL
+           AND (medicine_id = ? OR medicine_id IS NULL)
+           AND status = 'ACTIVE' AND _deleted = 0
+           AND (start_at IS NULL OR start_at <= ?)
+           AND (end_at IS NULL OR end_at >= ?)
+         ORDER BY
+           CASE WHEN medicine_id = ? THEN 0 ELSE 1 END ASC,
+           priority DESC,
+           created_at DESC
+         LIMIT 1`,
+        [organizationId, medicineId, nowIso, nowIso, medicineId],
+      );
     }
 
     let freeQuantity = 0;
@@ -104,18 +107,16 @@ export class SupplierSchemeEngine {
     }
 
     const totalReceivedQuantity = billedQuantity + freeQuantity;
-
-    // 2. Exact Money Calculations
     const lineGross = Money.round2(billedQuantity * purchasePrice);
     const lineDiscountAmt = Money.round2((lineGross * tradeDiscountPct) / 100);
     const flatDiscountRs = Money.toRupees(flatDiscountPaise);
     const totalPaidAmount = Math.max(0, Money.round2(lineGross - lineDiscountAmt - flatDiscountRs));
     const totalPaidAmountPaise = Money.toPaise(totalPaidAmount);
 
-    // 3. Effective Unit Cost: total paid / total received physical units
-    const effectiveUnitCostPaise = totalReceivedQuantity > 0
-      ? Math.round(totalPaidAmountPaise / totalReceivedQuantity)
-      : Money.toPaise(purchasePrice);
+    const effectiveUnitCostPaise =
+      totalReceivedQuantity > 0
+        ? Math.round(totalPaidAmountPaise / totalReceivedQuantity)
+        : Money.toPaise(purchasePrice);
     const effectiveUnitCost = Money.toRupees(effectiveUnitCostPaise);
 
     return {
@@ -134,31 +135,54 @@ export class SupplierSchemeEngine {
     };
   }
 
-  /**
-   * Supplier Schemes CRUD
-   */
-  static listSchemes(organizationId: string): SupplierScheme[] {
-    return localDb
-      .prepare(
-        `SELECT ss.*, sup.name as supplier_name, med.name as medicine_name
-         FROM supplier_schemes ss
-         LEFT JOIN suppliers sup ON sup.id = ss.supplier_id OR sup._local_id = ss.supplier_id
-         LEFT JOIN medicines med ON med.id = ss.medicine_id OR med._local_id = ss.medicine_id
-         WHERE (ss.organization_id = ?) AND ss._deleted = 0
-         ORDER BY ss.priority DESC, ss.created_at DESC`
-      )
-      .all(organizationId) as SupplierScheme[];
+  static async listSchemes(organizationId: string): Promise<SupplierScheme[]> {
+    return (await dbQuery<SupplierScheme>(
+      `SELECT ss.*, sup.name AS supplier_name, med.name AS medicine_name
+       FROM supplier_schemes ss
+       LEFT JOIN suppliers sup ON (sup.id = ss.supplier_id OR sup._local_id = ss.supplier_id) AND sup._deleted = 0
+       LEFT JOIN medicines med ON (med.id = ss.medicine_id OR med._local_id = ss.medicine_id) AND med._deleted = 0
+       WHERE ss.organization_id = ? AND ss._deleted = 0
+       ORDER BY ss.priority DESC, ss.created_at DESC`,
+      [organizationId],
+    )) as SupplierScheme[];
   }
 
-  static createScheme(data: Partial<SupplierScheme>): SupplierScheme {
+  static async createScheme(data: Partial<SupplierScheme>): Promise<SupplierScheme> {
+    const orgId = data.organization_id;
+    if (!orgId) {
+      throw new AppError(400, 'organization_id is required', 'ORG_REQUIRED');
+    }
+
+    if (data.supplier_id) {
+      const sup = await dbQueryOne(
+        `SELECT id FROM suppliers
+         WHERE (id = ? OR _local_id = ?) AND _deleted = 0
+           AND (organization_id = ? OR clinic_id IN (SELECT clinic_id FROM stores WHERE organization_id = ? AND _deleted = 0))
+         LIMIT 1`,
+        [data.supplier_id, data.supplier_id, orgId, orgId],
+      );
+      if (!sup) throw new AppError(404, 'Supplier not found in organization', 'SUPPLIER_NOT_FOUND');
+    }
+
+    if (data.medicine_id) {
+      const med = await dbQueryOne(
+        `SELECT id FROM medicines
+         WHERE (id = ? OR _local_id = ?) AND _deleted = 0
+           AND (organization_id = ? OR clinic_id IN (SELECT clinic_id FROM stores WHERE organization_id = ? AND _deleted = 0))
+         LIMIT 1`,
+        [data.medicine_id, data.medicine_id, orgId, orgId],
+      );
+      if (!med) throw new AppError(404, 'Medicine not found in organization', 'MEDICINE_NOT_FOUND');
+    }
+
     const id = data.id || uuidv4();
-    const created = localMutate({
+    const created = await dbMutate({
       table: 'supplier_schemes',
       operation: 'INSERT',
       data: {
         id,
         _local_id: id,
-        organization_id: data.organization_id,
+        organization_id: orgId,
         supplier_id: data.supplier_id || null,
         name: data.name,
         scheme_type: data.scheme_type || 'BUY_X_GET_Y_FREE',
@@ -174,7 +198,7 @@ export class SupplierSchemeEngine {
         end_at: data.end_at || null,
         status: data.status || 'ACTIVE',
         priority: data.priority ?? 10,
-        config_json: typeof data.config_json === 'object' ? JSON.stringify(data.config_json) : (data.config_json || '{}'),
+        config_json: typeof data.config_json === 'object' ? JSON.stringify(data.config_json) : data.config_json || '{}',
       },
     });
     return created as SupplierScheme;

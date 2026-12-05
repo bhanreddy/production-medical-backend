@@ -7,7 +7,8 @@ build/
 
 # Environment variables
 .env
-.env*.local
+.env.*
+!.env.example
 
 # SQLite database
 *.db
@@ -26,4 +27,5 @@ logs/
 .DS_Store
 .catalyst-build/
 .catalyst-qa.json
+app-config.json
 app-config.local.json

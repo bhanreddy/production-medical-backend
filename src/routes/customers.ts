@@ -308,6 +308,7 @@ customersRouter.get("/reminders/due", requireAuth, listDueReminders);
 customersRouter.patch(
   "/reminders/:id/sent",
   requireAuth,
+  requireRole("PHARMACIST", "OWNER", "STORE_MANAGER", "ADMIN", "SUPER_ADMIN"),
   async (req, res, next) => {
     try {
       const clinicId = req.user!.clinic_id!;

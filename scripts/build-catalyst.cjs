@@ -4,7 +4,10 @@ const { spawnSync } = require('node:child_process');
 const root = path.resolve(__dirname, '..');
 const output = path.join(root, '.catalyst-build');
 function run(command, args, cwd = root) {
-  const result = spawnSync(command, args, { cwd, stdio: 'inherit' });
+  const isWinNpm = process.platform === 'win32' && command === 'npm';
+  const result = isWinNpm
+    ? spawnSync(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', 'npm', ...args], { cwd, stdio: 'inherit' })
+    : spawnSync(command, args, { cwd, stdio: 'inherit' });
   if (result.error) throw result.error;
   if (result.status !== 0) process.exit(result.status || 1);
 }
@@ -14,6 +17,9 @@ fs.mkdirSync(output, { recursive: true, mode: 0o700 });
 for (const file of ['package.json', 'package-lock.json']) fs.copyFileSync(path.join(root, file), path.join(output, file));
 fs.cpSync(path.join(root, 'dist'), path.join(output, 'dist'), { recursive: true, filter: file => !file.includes('__tests__') });
 fs.cpSync(path.join(root, 'migrations'), path.join(output, 'migrations'), { recursive: true });
+if (fs.existsSync(path.join(root, 'docs'))) {
+  fs.cpSync(path.join(root, 'docs'), path.join(output, 'docs'), { recursive: true });
+}
 // Build Linux AMD64 dependencies without executing a foreign binary on macOS.
 run('npm', ['ci', '--omit=dev', '--ignore-scripts', '--os=linux', '--cpu=x64', '--no-audit', '--no-fund'], output);
 run(process.execPath, [path.join(output, 'node_modules/prebuild-install/bin.js'), '--platform=linux', '--arch=x64', '--target=24.14.1', '--runtime=node'], path.join(output, 'node_modules/better-sqlite3'));
@@ -32,7 +38,7 @@ for (const key of ['DATABASE_URL', 'SUPABASE_URL', 'SUPABASE_SERVICE_ROLE_KEY', 
   if (!source[key]?.trim()) throw new Error(`Missing required runtime setting: ${key}`);
 }
 const variables = Object.fromEntries(keys.filter(key => source[key]?.trim()).map(key => [key, source[key]]));
-Object.assign(variables, { NODE_ENV: 'production', DURABLE_RUNTIME: 'postgres', DURABLE_RUNTIME_KEY: 'medical-pos', LOCAL_DB_PATH: ':memory:' });
+Object.assign(variables, { NODE_ENV: 'production', LOCAL_DB_PATH: ':memory:' });
 // AppSail sends this configuration separately and excludes app-config.json from the code archive.
 fs.writeFileSync(path.join(output, 'app-config.json'), JSON.stringify({
   command: 'node dist/server.js', build_path: '.', stack: 'node24', memory: 512,

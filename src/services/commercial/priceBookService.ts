@@ -1,7 +1,7 @@
-import { localDb } from '../../local-db';
-import { localMutate } from '../../lib/localMutate';
-import { Money } from '../../lib/money';
 import { v4 as uuidv4 } from 'uuid';
+import { AppError } from '../../lib/appError';
+import { Money } from '../../lib/money';
+import { dbMutate, dbQuery, dbQueryOne } from '../../lib/repo';
 import {
   PriceBook,
   PriceBookItem,
@@ -24,9 +24,9 @@ export interface ResolvePriceParams {
 
 export class PriceBookService {
   /**
-   * Resolves the authoritative base price hierarchy for a product in a given store/org/customer context.
+   * Resolves the authoritative base price hierarchy within tenant boundaries.
    */
-  static resolveHierarchy(params: ResolvePriceParams): ResolvedPriceHierarchy {
+  static async resolveHierarchy(params: ResolvePriceParams): Promise<ResolvedPriceHierarchy> {
     const {
       organizationId,
       storeId,
@@ -40,26 +40,27 @@ export class PriceBookService {
     } = params;
 
     const asOfIso = asOfDate.toISOString();
+    const medScope = `(organization_id = ? OR (organization_id IS NULL AND clinic_id IN (SELECT clinic_id FROM stores WHERE organization_id = ? AND _deleted = 0)))`;
 
-    // 1. Fetch medicine and batch defaults as absolute baseline
-    const medRow: any = localDb
-      .prepare('SELECT * FROM medicines WHERE (id = ? OR _local_id = ?) AND _deleted = 0')
-      .get(medicineId, medicineId);
+    const medRow = await dbQueryOne<any>(
+      `SELECT * FROM medicines WHERE (id = ? OR _local_id = ?) AND _deleted = 0 AND ${medScope} LIMIT 1`,
+      [medicineId, medicineId, organizationId, organizationId],
+    );
 
     let batchRow: any = null;
     if (batchId) {
-      batchRow = localDb
-        .prepare('SELECT * FROM medicine_batches WHERE (id = ? OR _local_id = ?) AND _deleted = 0')
-        .get(batchId, batchId);
+      batchRow = await dbQueryOne<any>(
+        `SELECT * FROM medicine_batches WHERE (id = ? OR _local_id = ?) AND _deleted = 0 AND ${medScope} LIMIT 1`,
+        [batchId, batchId, organizationId, organizationId],
+      );
     } else {
-      batchRow = localDb
-        .prepare(
-          `SELECT * FROM medicine_batches 
-           WHERE (medicine_id = ? OR medicine_id = ?) AND (store_id = ? OR store_id IS NULL) 
-             AND quantity_remaining > 0 AND _deleted = 0
-           ORDER BY expiry_date ASC LIMIT 1`
-        )
-        .get(medicineId, medicineId, storeId || null);
+      batchRow = await dbQueryOne<any>(
+        `SELECT * FROM medicine_batches
+         WHERE medicine_id = ? AND (store_id = ? OR store_id IS NULL) AND ${medScope}
+           AND quantity_remaining > 0 AND _deleted = 0
+         ORDER BY expiry_date ASC LIMIT 1`,
+        [medicineId, storeId || null, organizationId, organizationId],
+      );
     }
 
     const defaultMrp = Number(batchRow?.mrp ?? medRow?.mrp ?? 0);
@@ -67,7 +68,6 @@ export class PriceBookService {
     const defaultMrpPaise = Money.toPaise(defaultMrp * conversionFactor);
     const defaultCostPaise = Money.toPaise(defaultCost * conversionFactor);
 
-    // Fallback baseline object
     const defaultHierarchy: ResolvedPriceHierarchy = {
       mrpPaise: defaultMrpPaise,
       basePricePaise: defaultMrpPaise,
@@ -82,95 +82,91 @@ export class PriceBookService {
       return defaultHierarchy;
     }
 
-    // 2. Query applicable active price books in order of precedence:
-    // STORE (priority 400+) > REGION (300+) > ORG (200+) > CUSTOMER_GROUP (100+)
     const candidatePriceBooks: Array<PriceBook & { resolvedPriority: number; scope_type: string }> = [];
 
-    // 2a. Store Scoped Price Books
     if (storeId) {
-      const storePbs: any[] = localDb
-        .prepare(
-          `SELECT pb.*, pbs.scope_type, (pb.priority + 400) as resolvedPriority
-           FROM price_books pb
-           JOIN price_book_scopes pbs ON pbs.price_book_id = pb.id OR pbs.price_book_id = pb._local_id
-           WHERE (pb.organization_id = ?)
-             AND pb.status = 'ACTIVE' AND pb._deleted = 0
-             AND pbs.scope_type = 'STORE' AND (pbs.scope_id = ? OR pbs.scope_id = ?)
-             AND (pb.start_at IS NULL OR pb.start_at <= ?)
-             AND (pb.end_at IS NULL OR pb.end_at >= ?)`
-        )
-        .all(organizationId, storeId, storeId, asOfIso, asOfIso);
-      candidatePriceBooks.push(...storePbs);
-    }
-
-    // 2b. Region Scoped Price Books
-    if (regionId) {
-      const regionPbs: any[] = localDb
-        .prepare(
-          `SELECT pb.*, pbs.scope_type, (pb.priority + 300) as resolvedPriority
-           FROM price_books pb
-           JOIN price_book_scopes pbs ON pbs.price_book_id = pb.id OR pbs.price_book_id = pb._local_id
-           WHERE (pb.organization_id = ?)
-             AND pb.status = 'ACTIVE' AND pb._deleted = 0
-             AND pbs.scope_type = 'REGION' AND (pbs.scope_id = ? OR pbs.scope_id = ?)
-             AND (pb.start_at IS NULL OR pb.start_at <= ?)
-             AND (pb.end_at IS NULL OR pb.end_at >= ?)`
-        )
-        .all(organizationId, regionId, regionId, asOfIso, asOfIso);
-      candidatePriceBooks.push(...regionPbs);
-    }
-
-    // 2c. Organization Scoped Price Books
-    const orgPbs: any[] = localDb
-      .prepare(
-        `SELECT pb.*, 'ORGANIZATION' as scope_type, (pb.priority + 200) as resolvedPriority
+      const storePbs = await dbQuery<any>(
+        `SELECT pb.*, pbs.scope_type, (pb.priority + 400) AS resolved_priority
          FROM price_books pb
-         WHERE (pb.organization_id = ?)
-           AND pb.status = 'ACTIVE' AND pb._deleted = 0
-           AND (pb.scope = 'ORGANIZATION' OR pb.is_default = 1)
+         JOIN price_book_scopes pbs ON (pbs.price_book_id = pb.id OR pbs.price_book_id = pb._local_id)
+         WHERE pb.organization_id = ?
+           AND pb.status = 'ACTIVE' AND pb._deleted = 0 AND pbs._deleted = 0
+           AND pbs.scope_type = 'STORE' AND pbs.scope_id = ?
            AND (pb.start_at IS NULL OR pb.start_at <= ?)
-           AND (pb.end_at IS NULL OR pb.end_at >= ?)`
-      )
-      .all(organizationId, asOfIso, asOfIso);
-    candidatePriceBooks.push(...orgPbs);
-
-    // 2d. Customer Group Price Books
-    if (customerGroupId) {
-      const cgPbs: any[] = localDb
-        .prepare(
-          `SELECT pb.*, 'CUSTOMER_GROUP' as scope_type, (pb.priority + 100) as resolvedPriority
-           FROM price_books pb
-           JOIN customer_groups cg ON (cg.default_price_book_id = pb.id OR cg.default_price_book_id = pb._local_id)
-           WHERE (pb.organization_id = ?)
-             AND (cg.id = ? OR cg._local_id = ?)
-             AND pb.status = 'ACTIVE' AND pb._deleted = 0
-             AND (pb.start_at IS NULL OR pb.start_at <= ?)
-             AND (pb.end_at IS NULL OR pb.end_at >= ?)`
-        )
-        .all(organizationId, customerGroupId, customerGroupId, asOfIso, asOfIso);
-      candidatePriceBooks.push(...cgPbs);
+           AND (pb.end_at IS NULL OR pb.end_at >= ?)`,
+        [organizationId, storeId, asOfIso, asOfIso],
+      );
+      candidatePriceBooks.push(
+        ...storePbs.map((r) => ({ ...r, resolvedPriority: Number(r.resolved_priority ?? r.resolvedPriority ?? 0) })),
+      );
     }
 
-    // Sort candidate price books by resolvedPriority DESC
+    if (regionId) {
+      const regionPbs = await dbQuery<any>(
+        `SELECT pb.*, pbs.scope_type, (pb.priority + 300) AS resolved_priority
+         FROM price_books pb
+         JOIN price_book_scopes pbs ON (pbs.price_book_id = pb.id OR pbs.price_book_id = pb._local_id)
+         WHERE pb.organization_id = ?
+           AND pb.status = 'ACTIVE' AND pb._deleted = 0 AND pbs._deleted = 0
+           AND pbs.scope_type = 'REGION' AND pbs.scope_id = ?
+           AND (pb.start_at IS NULL OR pb.start_at <= ?)
+           AND (pb.end_at IS NULL OR pb.end_at >= ?)`,
+        [organizationId, regionId, asOfIso, asOfIso],
+      );
+      candidatePriceBooks.push(
+        ...regionPbs.map((r) => ({ ...r, resolvedPriority: Number(r.resolved_priority ?? r.resolvedPriority ?? 0) })),
+      );
+    }
+
+    const orgPbs = await dbQuery<any>(
+      `SELECT pb.*, 'ORGANIZATION' AS scope_type, (pb.priority + 200) AS resolved_priority
+       FROM price_books pb
+       WHERE pb.organization_id = ?
+         AND pb.status = 'ACTIVE' AND pb._deleted = 0
+         AND (pb.scope = 'ORGANIZATION' OR pb.is_default = 1)
+         AND (pb.start_at IS NULL OR pb.start_at <= ?)
+         AND (pb.end_at IS NULL OR pb.end_at >= ?)`,
+      [organizationId, asOfIso, asOfIso],
+    );
+    candidatePriceBooks.push(
+      ...orgPbs.map((r) => ({ ...r, resolvedPriority: Number(r.resolved_priority ?? r.resolvedPriority ?? 0) })),
+    );
+
+    if (customerGroupId) {
+      const cgPbs = await dbQuery<any>(
+        `SELECT pb.*, 'CUSTOMER_GROUP' AS scope_type, (pb.priority + 100) AS resolved_priority
+         FROM price_books pb
+         JOIN customer_groups cg ON (cg.default_price_book_id = pb.id OR cg.default_price_book_id = pb._local_id)
+         WHERE pb.organization_id = ?
+           AND (cg.id = ? OR cg._local_id = ?) AND cg.organization_id = ?
+           AND pb.status = 'ACTIVE' AND pb._deleted = 0
+           AND (pb.start_at IS NULL OR pb.start_at <= ?)
+           AND (pb.end_at IS NULL OR pb.end_at >= ?)`,
+        [organizationId, customerGroupId, customerGroupId, organizationId, asOfIso, asOfIso],
+      );
+      candidatePriceBooks.push(
+        ...cgPbs.map((r) => ({ ...r, resolvedPriority: Number(r.resolved_priority ?? r.resolvedPriority ?? 0) })),
+      );
+    }
+
     candidatePriceBooks.sort((a, b) => b.resolvedPriority - a.resolvedPriority);
 
-    // 3. For each candidate price book, check if item override exists
     for (const pb of candidatePriceBooks) {
       const pbId = pb.id || pb._local_id;
-      const itemRow: any = localDb
-        .prepare(
-          `SELECT * FROM price_book_items
-           WHERE (price_book_id = ? OR price_book_id = ?)
-             AND (medicine_id = ? OR medicine_id = ?)
-             AND is_active = 1 AND _deleted = 0
-             AND (start_at IS NULL OR start_at <= ?)
-             AND (end_at IS NULL OR end_at >= ?)
-           LIMIT 1`
-        )
-        .get(pbId, pbId, medicineId, medicineId, asOfIso, asOfIso);
+      const itemRow = await dbQueryOne<any>(
+        `SELECT * FROM price_book_items
+         WHERE (price_book_id = ? OR price_book_id = ?)
+           AND medicine_id = ?
+           AND organization_id = ?
+           AND is_active = 1 AND _deleted = 0
+           AND (start_at IS NULL OR start_at <= ?)
+           AND (end_at IS NULL OR end_at >= ?)
+         LIMIT 1`,
+        [pbId, pbId, medicineId, organizationId, asOfIso, asOfIso],
+      );
 
       if (itemRow) {
-        const factor = (itemRow.unit_type === unitType) ? 1.0 : conversionFactor;
+        const factor = itemRow.unit_type === unitType ? 1.0 : conversionFactor;
         const itemMrpPaise = Math.round((Number(itemRow.mrp_paise) || defaultMrpPaise) * factor);
         const itemSellingPricePaise = Math.round(Number(itemRow.selling_price_paise) * factor);
         const itemMinPricePaise = Math.round((Number(itemRow.min_price_paise) || defaultCostPaise) * factor);
@@ -194,22 +190,18 @@ export class PriceBookService {
       }
     }
 
-    // Return default if no specific price book item matched
     return defaultHierarchy;
   }
 
-  /**
-   * Helper: Seeds a default retail price book for an organization if missing
-   */
-  static ensureDefaultRetailPriceBook(organizationId: string): PriceBook {
-    const existing: any = localDb
-      .prepare('SELECT * FROM price_books WHERE organization_id = ? AND is_default = 1 AND _deleted = 0')
-      .get(organizationId);
-
+  static async ensureDefaultRetailPriceBook(organizationId: string): Promise<PriceBook> {
+    const existing = await dbQueryOne<PriceBook>(
+      'SELECT * FROM price_books WHERE organization_id = ? AND is_default = 1 AND _deleted = 0 LIMIT 1',
+      [organizationId],
+    );
     if (existing) return existing;
 
     const id = uuidv4();
-    const pb = localMutate({
+    const pb = await dbMutate({
       table: 'price_books',
       operation: 'INSERT',
       data: {
@@ -226,28 +218,27 @@ export class PriceBookService {
         is_default: 1,
       },
     });
-
     return pb as PriceBook;
   }
 
-  /**
-   * Price Book CRUD
-   */
-  static listPriceBooks(organizationId: string): PriceBook[] {
-    return localDb
-      .prepare(
-        `SELECT pb.*, 
-          (SELECT COUNT(*) FROM price_book_items WHERE price_book_id = pb.id OR price_book_id = pb._local_id) as item_count
-         FROM price_books pb 
-         WHERE (pb.organization_id = ?) AND pb._deleted = 0
-         ORDER BY pb.priority DESC, pb.created_at DESC`
-      )
-      .all(organizationId) as PriceBook[];
+  static async listPriceBooks(organizationId: string): Promise<PriceBook[]> {
+    return (await dbQuery<PriceBook>(
+      `SELECT pb.*,
+        (SELECT COUNT(*) FROM price_book_items pbi
+         WHERE (pbi.price_book_id = pb.id OR pbi.price_book_id = pb._local_id) AND pbi._deleted = 0) AS item_count
+       FROM price_books pb
+       WHERE pb.organization_id = ? AND pb._deleted = 0
+       ORDER BY pb.priority DESC, pb.created_at DESC`,
+      [organizationId],
+    )) as PriceBook[];
   }
 
-  static createPriceBook(data: Partial<PriceBook> & { scopes?: PriceBookScope[] }): PriceBook {
+  static async createPriceBook(data: Partial<PriceBook> & { scopes?: PriceBookScope[] }): Promise<PriceBook> {
+    if (!data.organization_id) {
+      throw new AppError(400, 'organization_id is required', 'ORG_REQUIRED');
+    }
     const id = data.id || uuidv4();
-    const pb = localMutate({
+    const pb = await dbMutate({
       table: 'price_books',
       operation: 'INSERT',
       data: {
@@ -270,7 +261,7 @@ export class PriceBookService {
     if (Array.isArray(data.scopes) && data.scopes.length > 0) {
       for (const s of data.scopes) {
         const sId = uuidv4();
-        localMutate({
+        await dbMutate({
           table: 'price_book_scopes',
           operation: 'INSERT',
           data: {
@@ -288,21 +279,38 @@ export class PriceBookService {
     return pb as PriceBook;
   }
 
-  static setPriceBookItem(data: Partial<PriceBookItem>): PriceBookItem {
-    const id = data.id || uuidv4();
-    const existing: any = localDb
-      .prepare(
-        `SELECT * FROM price_book_items 
-         WHERE (price_book_id = ? OR price_book_id = ?) AND (medicine_id = ? OR medicine_id = ?) AND _deleted = 0`
-      )
-      .get(data.price_book_id, data.price_book_id, data.medicine_id, data.medicine_id);
+  static async setPriceBookItem(data: Partial<PriceBookItem>): Promise<PriceBookItem> {
+    const orgId = data.organization_id;
+    if (!orgId || !data.price_book_id) {
+      throw new AppError(400, 'organization_id and price_book_id are required', 'INVALID_INPUT');
+    }
+
+    const pbRow = await dbQueryOne(
+      'SELECT id FROM price_books WHERE (id = ? OR _local_id = ?) AND organization_id = ? AND _deleted = 0 LIMIT 1',
+      [data.price_book_id, data.price_book_id, orgId],
+    );
+    if (!pbRow) {
+      throw new AppError(404, 'Price book not found in organization', 'PRICE_BOOK_NOT_FOUND');
+    }
+
+    const existing = await dbQueryOne<any>(
+      `SELECT * FROM price_book_items
+       WHERE (price_book_id = ? OR price_book_id = ?)
+         AND medicine_id = ?
+         AND organization_id = ?
+         AND _deleted = 0
+       LIMIT 1`,
+      [data.price_book_id, data.price_book_id, data.medicine_id, orgId],
+    );
 
     if (existing) {
-      const updated = localMutate({
+      const updated = await dbMutate({
         table: 'price_book_items',
         operation: 'UPDATE',
+        whereScope: { organization_id: orgId },
         data: {
-          _local_id: existing._local_id,
+          _local_id: existing._local_id || existing.id,
+          id: existing.id,
           mrp_paise: data.mrp_paise ?? existing.mrp_paise,
           selling_price_paise: data.selling_price_paise ?? existing.selling_price_paise,
           min_price_paise: data.min_price_paise ?? existing.min_price_paise,
@@ -315,13 +323,14 @@ export class PriceBookService {
       return updated as PriceBookItem;
     }
 
-    const created = localMutate({
+    const id = data.id || uuidv4();
+    const created = await dbMutate({
       table: 'price_book_items',
       operation: 'INSERT',
       data: {
         id,
         _local_id: id,
-        organization_id: data.organization_id,
+        organization_id: orgId,
         price_book_id: data.price_book_id,
         medicine_id: data.medicine_id,
         batch_id: data.batch_id || null,
@@ -338,9 +347,20 @@ export class PriceBookService {
     return created as PriceBookItem;
   }
 
-  static setPriceBookScope(data: Partial<PriceBookScope>): PriceBookScope {
+  static async setPriceBookScope(data: Partial<PriceBookScope>): Promise<PriceBookScope> {
+    if (!data.organization_id || !data.price_book_id) {
+      throw new AppError(400, 'organization_id and price_book_id are required', 'INVALID_INPUT');
+    }
+    const pbRow = await dbQueryOne(
+      'SELECT id FROM price_books WHERE (id = ? OR _local_id = ?) AND organization_id = ? AND _deleted = 0 LIMIT 1',
+      [data.price_book_id, data.price_book_id, data.organization_id],
+    );
+    if (!pbRow) {
+      throw new AppError(404, 'Price book not found in organization', 'PRICE_BOOK_NOT_FOUND');
+    }
+
     const id = data.id || uuidv4();
-    const created = localMutate({
+    const created = await dbMutate({
       table: 'price_book_scopes',
       operation: 'INSERT',
       data: {

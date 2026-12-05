@@ -1,13 +1,25 @@
 import { Router } from 'express';
+import { z } from 'zod';
 import { requireAuth } from '../middleware/auth';
 import { supabaseAdmin } from '../config/supabase';
 
 const medicineMasterRouter = Router();
 
+const barcodeParamSchema = z.string().trim().min(1).max(100);
+
+function sanitizePostgrestSearch(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  return raw
+    .replace(/[,()*%;\\]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 80);
+}
+
 medicineMasterRouter.get('/master/search', requireAuth, async (req, res, next) => {
   try {
-    const q = (req.query.q as string) || '';
-    if (!q || q.length < 2) {
+    const q = sanitizePostgrestSearch(req.query.q);
+    if (q.length < 2) {
       return res.json({ data: [] });
     }
 
@@ -27,7 +39,12 @@ medicineMasterRouter.get('/master/search', requireAuth, async (req, res, next) =
 
 medicineMasterRouter.get('/master/barcode/:barcode', requireAuth, async (req, res, next) => {
   try {
-    const barcode = req.params.barcode;
+    const parsed = barcodeParamSchema.safeParse(req.params.barcode);
+    if (!parsed.success) {
+      return res.status(400).json({ error: { message: 'Invalid barcode', code: 'INVALID_BARCODE' } });
+    }
+    const barcode = parsed.data;
+
     const { data, error } = await supabaseAdmin
       .from('medicine_master')
       .select('name, generic_name, manufacturer, hsn_code, gst_rate, schedule, barcode, category, unit')

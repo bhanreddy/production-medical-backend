@@ -1,5 +1,5 @@
 // inventoryValuationService.ts — Valuation, Shrinkage & Inventory Health Score
-import { localDb } from '../../local-db';
+import { dbQuery } from '../../lib/repo';
 import { InventoryClassificationEngine } from './inventoryClassificationEngine';
 import { ExpiryIntelligenceEngine } from './expiryIntelligenceEngine';
 import { InventoryReconciliationServiceV2 } from './inventoryReconciliationV2';
@@ -14,7 +14,7 @@ export interface ValuationSummary {
   potentialGrossMarginPaise: number;
   potentialGrossMarginPct: number;
   healthScore: {
-    score: number; // 0 to 100
+    score: number;
     rating: 'EXCELLENT' | 'GOOD' | 'FAIR' | 'POOR' | 'CRITICAL';
     breakdown: {
       baseScore: number;
@@ -27,41 +27,57 @@ export interface ValuationSummary {
 }
 
 export class InventoryValuationService {
-  /**
-   * Compute comprehensive inventory valuation and health score
-   */
-  static getValuation(params: {
+  static async getValuation(params: {
     organizationId: string;
     storeId?: string | null;
     warehouseId?: string | null;
-  }): ValuationSummary {
+  }): Promise<ValuationSummary> {
     const { organizationId, storeId = null, warehouseId = null } = params;
 
     const locationCol = storeId ? 'store_id' : 'warehouse_id';
     const targetId = storeId || warehouseId;
 
-    let query = `
-      SELECT mb.*, 
-             COALESCE(ip.quantity_on_hand, mb.quantity_remaining, 0) as pos_on_hand,
-             COALESCE(ip.quantity_available, mb.quantity_remaining, 0) as pos_available
+    const query = targetId
+      ? `
+      SELECT mb.*,
+             COALESCE(ip.quantity_on_hand, mb.quantity_remaining, 0) AS pos_on_hand,
+             COALESCE(ip.quantity_available, mb.quantity_remaining, 0) AS pos_available
       FROM medicine_batches mb
-      LEFT JOIN inventory_positions ip ON ip.batch_id = mb.id AND ip.organization_id = ?
-      WHERE (mb._deleted = 0 OR mb._deleted IS NULL) AND (mb.is_disposed = 0 OR mb.is_disposed IS NULL)
-        AND mb.quantity_remaining > 0 AND mb.organization_id = ?
+      LEFT JOIN inventory_positions ip
+        ON ip.batch_id = mb.id AND ip.organization_id = ? AND ip.${locationCol} = ? AND ip._deleted = 0
+      WHERE mb._deleted = 0 AND (mb.is_disposed = 0 OR mb.is_disposed IS NULL)
+        AND mb.quantity_remaining > 0
+        AND (mb.organization_id = ? OR (mb.organization_id IS NULL AND mb.clinic_id IN (SELECT clinic_id FROM stores WHERE organization_id = ? AND _deleted = 0)))
+        AND (mb.${locationCol} = ? OR ip.${locationCol} = ?)
+    `
+      : `
+      SELECT mb.*,
+             COALESCE(ip.quantity_on_hand, mb.quantity_remaining, 0) AS pos_on_hand,
+             COALESCE(ip.quantity_available, mb.quantity_remaining, 0) AS pos_available
+      FROM medicine_batches mb
+      LEFT JOIN (
+        SELECT batch_id,
+               SUM(COALESCE(quantity_on_hand, 0)) AS quantity_on_hand,
+               SUM(COALESCE(quantity_available, 0)) AS quantity_available
+        FROM inventory_positions
+        WHERE organization_id = ? AND _deleted = 0
+        GROUP BY batch_id
+      ) ip ON ip.batch_id = mb.id
+      WHERE mb._deleted = 0 AND (mb.is_disposed = 0 OR mb.is_disposed IS NULL)
+        AND mb.quantity_remaining > 0
+        AND (mb.organization_id = ? OR (mb.organization_id IS NULL AND mb.clinic_id IN (SELECT clinic_id FROM stores WHERE organization_id = ? AND _deleted = 0)))
     `;
-    const queryParams: any[] = [organizationId, organizationId];
+    const queryParams: any[] = targetId
+      ? [organizationId, targetId, organizationId, organizationId, targetId, targetId]
+      : [organizationId, organizationId, organizationId];
 
-    if (targetId) {
-      query += ` AND (mb.${locationCol} = ? OR ip.${locationCol} = ?)`;
-      queryParams.push(targetId, targetId);
-    }
-
-    const batches: any[] = localDb.prepare(query).all(...queryParams);
+    const batches = await dbQuery<any>(query, queryParams);
 
     let totalUnitsOnHand = 0;
     let totalUnitsAvailable = 0;
     let totalCostValuePaise = 0;
     let totalMrpValuePaise = 0;
+    const costByMedicine = new Map<string, number>();
     const skuSet = new Set<string>();
 
     for (const b of batches) {
@@ -71,10 +87,12 @@ export class InventoryValuationService {
       const unitCost = Number(b.cost_price_paise || Math.round((b.purchase_price || 0) * 100));
       const unitMrp = Number(b.mrp_paise || Math.round((b.mrp || 0) * 100));
 
+      const lineCost = onHand * unitCost;
       totalUnitsOnHand += onHand;
       totalUnitsAvailable += available;
-      totalCostValuePaise += onHand * unitCost;
+      totalCostValuePaise += lineCost;
       totalMrpValuePaise += onHand * unitMrp;
+      costByMedicine.set(b.medicine_id, (costByMedicine.get(b.medicine_id) || 0) + lineCost);
     }
 
     const potentialGrossMarginPaise = Math.max(0, totalMrpValuePaise - totalCostValuePaise);
@@ -83,8 +101,7 @@ export class InventoryValuationService {
         ? Number(((potentialGrossMarginPaise / totalMrpValuePaise) * 100).toFixed(2))
         : 0;
 
-    // Compute Health Score factors
-    const classifications = InventoryClassificationEngine.computeClassifications({
+    const classifications = await InventoryClassificationEngine.computeClassifications({
       organizationId,
       storeId,
     });
@@ -94,16 +111,17 @@ export class InventoryValuationService {
     const stockoutPct = (outOfStockCount / totalMedicines) * 100;
     const stockoutDeduction = Math.min(25, Number((stockoutPct * 0.8).toFixed(1)));
 
-    const deadStockValuePaise = classifications
+    // Use holding cost of DEAD_STOCK SKUs (not 90d sales value, which is 0 by definition!)
+    const deadStockCostValuePaise = classifications
       .filter((c) => c.movementClass === 'DEAD_STOCK')
-      .reduce((sum, c) => sum + c.totalSalesValuePaise90d, 0);
+      .reduce((sum, c) => sum + (costByMedicine.get(c.medicineId) || 0), 0);
 
     const deadStockDeduction =
       totalCostValuePaise > 0
-        ? Math.min(25, Number(((deadStockValuePaise / totalCostValuePaise) * 50).toFixed(1)))
+        ? Math.min(25, Number(((deadStockCostValuePaise / totalCostValuePaise) * 50).toFixed(1)))
         : 0;
 
-    const expiryRisk = ExpiryIntelligenceEngine.getExpiryRiskItems({
+    const expiryRisk = await ExpiryIntelligenceEngine.getExpiryRiskItems({
       organizationId,
       storeId,
       daysThreshold: 90,
@@ -114,7 +132,7 @@ export class InventoryValuationService {
         ? Math.min(25, Number(((expiryRiskValue / totalCostValuePaise) * 100).toFixed(1)))
         : 0;
 
-    const recon = InventoryReconciliationServiceV2.reconcile({
+    const recon = await InventoryReconciliationServiceV2.reconcile({
       organizationId,
       storeId,
       warehouseId,

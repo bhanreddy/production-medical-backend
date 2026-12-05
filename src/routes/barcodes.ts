@@ -1,27 +1,41 @@
 import { Router, type Request } from 'express';
 import { z } from 'zod';
+import { v4 as uuidv4 } from 'uuid';
 import { AppError } from '../lib/appError';
 import { requireAuth } from '../middleware/auth';
 import { requireRole } from '../middleware/rbac';
-import { localDb } from '../local-db';
-import { v4 as uuidv4 } from 'uuid';
+import { dbMutate, dbQuery, dbQueryOne } from '../lib/repo';
 import { BARCODE_TYPES, PRODUCT_UNITS } from '../domain/units';
 
 export const barcodesRouter = Router();
 
-function organizationId(req: Request): string {
-  const clinic = localDb.prepare('SELECT organization_id FROM clinics WHERE (id = ? OR _local_id = ?) AND _deleted = 0')
-    .get(req.user!.clinic_id, req.user!.clinic_id) as { organization_id?: string } | undefined;
-  const id = clinic?.organization_id || req.user?.organization_id;
-  if (!id) throw new AppError(403, 'Choose a pharmacy before managing barcodes');
-  return id;
+async function resolveOrganizationId(req: Request): Promise<string> {
+  if (req.user?.organization_id) return String(req.user.organization_id);
+  if (req.user?.organizationId) return String(req.user.organizationId);
+  if (req.user?.clinic_id) {
+    const clinic = await dbQueryOne<{ organization_id?: string | null }>(
+      'SELECT organization_id FROM clinics WHERE (id = ? OR _local_id = ?) AND _deleted = 0 LIMIT 1',
+      [req.user.clinic_id, req.user.clinic_id],
+    );
+    if (clinic?.organization_id) return String(clinic.organization_id);
+  }
+  throw new AppError(403, 'Choose a pharmacy before managing barcodes');
 }
-function findMedicine(id: string, orgId: string) {
-  return localDb.prepare('SELECT * FROM medicines WHERE (id = ? OR _local_id = ?) AND organization_id = ? AND _deleted = 0 AND is_active = 1')
-    .get(id, id, orgId) as { id: string } | undefined;
+
+async function findMedicine(id: string, orgId: string) {
+  return await dbQueryOne<any>(
+    `SELECT * FROM medicines
+     WHERE (id = ? OR _local_id = ?)
+       AND (organization_id = ? OR (organization_id IS NULL AND clinic_id IN (SELECT clinic_id FROM stores WHERE organization_id = ? AND _deleted = 0)))
+       AND _deleted = 0 AND is_active = 1
+     LIMIT 1`,
+    [id, id, orgId, orgId],
+  );
 }
+
 const barcodeSchema = z.object({
-  medicine_id: z.string().min(1), barcode: z.string().trim().min(1).max(128),
+  medicine_id: z.string().min(1),
+  barcode: z.string().trim().min(1).max(128),
   barcode_type: z.enum(BARCODE_TYPES).default('MANUFACTURER'),
   unit_type: z.enum(PRODUCT_UNITS).default('STRIP'),
   conversion_factor: z.number().finite().positive().default(1),
@@ -36,15 +50,15 @@ barcodesRouter.get('/lookup', requireAuth, async (req, res, next) => {
       return res.status(400).json({ error: 'code query param is required' });
     }
 
-    const orgId = organizationId(req);
+    const orgId = await resolveOrganizationId(req);
 
-    // Check alternate barcodes first
-    const barcodeRow: any = localDb
-      .prepare('SELECT * FROM product_barcodes WHERE barcode = ? AND organization_id = ? AND _deleted = 0')
-      .get(code, orgId);
+    const barcodeRow = await dbQueryOne<any>(
+      'SELECT * FROM product_barcodes WHERE barcode = ? AND organization_id = ? AND _deleted = 0 LIMIT 1',
+      [code, orgId],
+    );
 
     if (barcodeRow) {
-      const medicine = findMedicine(barcodeRow.medicine_id, orgId);
+      const medicine = await findMedicine(barcodeRow.medicine_id, orgId);
       if (!medicine) throw new AppError(404, 'Product not found for barcode');
 
       return res.json({
@@ -56,10 +70,14 @@ barcodesRouter.get('/lookup', requireAuth, async (req, res, next) => {
       });
     }
 
-    // Fallback: Check primary barcode on medicines table
-    const medicineRow: any = localDb
-      .prepare('SELECT * FROM medicines WHERE primary_barcode = ? AND organization_id = ? AND _deleted = 0 AND is_active = 1')
-      .get(code, orgId);
+    const medicineRow = await dbQueryOne<any>(
+      `SELECT * FROM medicines
+       WHERE primary_barcode = ?
+         AND (organization_id = ? OR (organization_id IS NULL AND clinic_id IN (SELECT clinic_id FROM stores WHERE organization_id = ? AND _deleted = 0)))
+         AND _deleted = 0 AND is_active = 1
+       LIMIT 1`,
+      [code, orgId, orgId],
+    );
 
     if (medicineRow) {
       return res.json({
@@ -86,13 +104,14 @@ barcodesRouter.get('/lookup', requireAuth, async (req, res, next) => {
 // GET /api/barcodes/medicine/:medicineId
 barcodesRouter.get('/medicine/:medicineId', requireAuth, async (req, res, next) => {
   try {
-    const orgId = organizationId(req);
-    const medicine = findMedicine(req.params.medicineId, orgId);
+    const orgId = await resolveOrganizationId(req);
+    const medicine = await findMedicine(req.params.medicineId, orgId);
     if (!medicine) throw new AppError(404, 'Medicine not found');
-    const medId = medicine.id;
-    const barcodes = localDb
-      .prepare('SELECT * FROM product_barcodes WHERE medicine_id = ? AND organization_id = ? AND _deleted = 0')
-      .all(medId, orgId);
+
+    const barcodes = await dbQuery(
+      'SELECT * FROM product_barcodes WHERE medicine_id = ? AND organization_id = ? AND _deleted = 0',
+      [medicine.id, orgId],
+    );
     res.json({ data: barcodes });
   } catch (err) {
     next(err);
@@ -102,15 +121,16 @@ barcodesRouter.get('/medicine/:medicineId', requireAuth, async (req, res, next) 
 // POST /api/barcodes
 barcodesRouter.post('/', requireAuth, requireRole('PHARMACIST', 'OWNER'), async (req, res, next) => {
   try {
-    const { medicine_id, barcode, barcode_type, unit_type, conversion_factor, is_primary } = barcodeSchema.parse(req.body);
-    const orgId = organizationId(req);
-    const medicine = findMedicine(medicine_id, orgId);
+    const { medicine_id, barcode, barcode_type, unit_type, conversion_factor, is_primary } =
+      barcodeSchema.parse(req.body);
+    const orgId = await resolveOrganizationId(req);
+    const medicine = await findMedicine(medicine_id, orgId);
     if (!medicine) throw new AppError(404, 'Medicine not found');
 
-    // Check duplicate within organization
-    const existing: any = localDb
-      .prepare('SELECT * FROM product_barcodes WHERE organization_id = ? AND barcode = ? AND _deleted = 0')
-      .get(orgId, barcode);
+    const existing = await dbQueryOne(
+      'SELECT id FROM product_barcodes WHERE organization_id = ? AND barcode = ? AND _deleted = 0 LIMIT 1',
+      [orgId, barcode],
+    );
 
     if (existing) {
       return res.status(409).json({ error: `Barcode ${barcode} already registered in organization` });
@@ -119,29 +139,25 @@ barcodesRouter.post('/', requireAuth, requireRole('PHARMACIST', 'OWNER'), async 
     const id = uuidv4();
     const now = new Date().toISOString();
 
-    localDb
-      .prepare(
-        `INSERT INTO product_barcodes (
-           id, _local_id, organization_id, medicine_id, barcode, barcode_type,
-           unit_type, conversion_factor, is_primary, created_at, updated_at, _updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run(
+    await dbMutate({
+      table: 'product_barcodes',
+      operation: 'INSERT',
+      data: {
         id,
-        id,
-        orgId,
-        medicine.id,
+        _local_id: id,
+        organization_id: orgId,
+        medicine_id: medicine.id,
         barcode,
         barcode_type,
         unit_type,
         conversion_factor,
-        is_primary ? 1 : 0,
-        now,
-        now,
-        now
-      );
+        is_primary: is_primary ? 1 : 0,
+        created_at: now,
+        updated_at: now,
+      },
+    });
 
-    const created = localDb.prepare('SELECT * FROM product_barcodes WHERE id = ?').get(id);
+    const created = await dbQueryOne('SELECT * FROM product_barcodes WHERE id = ? LIMIT 1', [id]);
     res.status(201).json({ data: created });
   } catch (err) {
     next(err);

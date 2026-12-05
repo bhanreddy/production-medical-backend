@@ -11,7 +11,8 @@ export type PhonePePayResponse = {
 export type PhonePeOrderStatus = {
   state?: string;
   orderId?: string;
-  paymentDetails?: Array<{ state?: string; transactionId?: string }>;
+  amount?: number;
+  paymentDetails?: Array<{ state?: string; transactionId?: string; amount?: number }>;
   code?: string;
   message?: string;
 };

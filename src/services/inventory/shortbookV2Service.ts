@@ -1,22 +1,20 @@
 // shortbookV2Service.ts — Shortbook V2 Multi-Source Request Consolidation Service
-import { localDb } from '../../local-db';
 import { v4 as uuidv4 } from 'uuid';
+import { AppError } from '../../lib/appError';
+import { dbMutate, dbQuery } from '../../lib/repo';
 import { ShortbookConsolidatedItem } from '../../domain/inventoryTypes';
 
 export class ShortbookV2Service {
-  /**
-   * Add or aggregate an out-of-stock request into Shortbook V2
-   */
-  static recordShortageRequest(params: {
+  static async recordShortageRequest(params: {
     clinicId?: string | null;
     medicineId: string;
     quantityNeeded?: number;
     reason?: string;
     source?: 'LOW_STOCK' | 'STOCKOUT' | 'CUSTOMER_REQUEST' | 'PRESCRIPTION_UNAVAILABLE' | 'MANUAL';
     preferredSupplierId?: string | null;
-  }): any {
+  }): Promise<any> {
     const {
-      clinicId = 'default-clinic',
+      clinicId,
       medicineId,
       quantityNeeded = 1,
       reason = 'Out of Stock',
@@ -24,52 +22,45 @@ export class ShortbookV2Service {
       preferredSupplierId = null,
     } = params;
 
+    if (!clinicId) {
+      throw new AppError(400, 'clinicId is required to record shortage request', 'CLINIC_REQUIRED');
+    }
+
     const id = uuidv4();
     const now = new Date().toISOString();
 
-    localDb
-      .prepare(
-        `INSERT INTO shortbook (
-          id, _local_id, clinic_id, medicine_id, reason, quantity_needed,
-          preferred_supplier_id, is_ordered, created_at, _updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`
-      )
-      .run(
+    await dbMutate({
+      table: 'shortbook',
+      operation: 'INSERT',
+      data: {
         id,
-        id,
-        clinicId,
-        medicineId,
-        `[${source}] ${reason}`,
-        quantityNeeded,
-        preferredSupplierId,
-        now,
-        now
-      );
+        _local_id: id,
+        clinic_id: clinicId,
+        medicine_id: medicineId,
+        reason: `[${source}] ${reason}`,
+        quantity_needed: quantityNeeded,
+        preferred_supplier_id: preferredSupplierId,
+        is_ordered: 0,
+        created_at: now,
+      },
+    });
 
     return { id, medicineId, quantityNeeded, source, recordedAt: now };
   }
 
-  /**
-   * Fetch consolidated shortbook entries aggregating repeat requests
-   */
-  static getConsolidatedShortbook(clinicId?: string | null): ShortbookConsolidatedItem[] {
-    let query = `
-      SELECT sb.*, m.name as medicine_name, m.generic_name,
-             s.name as supplier_name
+  static async getConsolidatedShortbook(clinicId?: string | null): Promise<ShortbookConsolidatedItem[]> {
+    if (!clinicId) {
+      throw new AppError(400, 'clinicId is required to view shortbook', 'CLINIC_REQUIRED');
+    }
+    const query = `
+      SELECT sb.*, m.name AS medicine_name, m.generic_name, s.name AS supplier_name
       FROM shortbook sb
       JOIN medicines m ON m.id = sb.medicine_id
       LEFT JOIN suppliers s ON s.id = sb.preferred_supplier_id
-      WHERE sb.is_ordered = 0
+      WHERE sb.is_ordered = 0 AND sb._deleted = 0 AND sb.clinic_id = ?
+      ORDER BY sb.created_at DESC
     `;
-    const params: any[] = [];
-    if (clinicId) {
-      query += ` AND sb.clinic_id = ?`;
-      params.push(clinicId);
-    }
-    query += ` ORDER BY sb.created_at DESC`;
-
-    const rows: any[] = localDb.prepare(query).all(...params);
-
+    const rows = await dbQuery<any>(query, [clinicId]);
     const consolidatedMap = new Map<string, ShortbookConsolidatedItem>();
 
     for (const r of rows) {

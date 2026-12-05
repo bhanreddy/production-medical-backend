@@ -5,6 +5,7 @@ import { supabaseAdmin } from "../config/supabase";
 import { requireAuth } from "../middleware/auth";
 import { requireRole } from "../middleware/rbac";
 import { AppError } from "../lib/appError";
+import { dbQuery, dbQueryOne, isPostgresActive } from "../lib/repo";
 
 export const adminRouter = Router();
 adminRouter.use(requireAuth, requireRole("SUPER_ADMIN"));
@@ -22,8 +23,43 @@ const profileSchema = z.object({
 });
 adminRouter.get("/stats", async (_req, res, next) => {
   try {
+    if (isPostgresActive()) {
+      const [summary, planRows] = await Promise.all([
+        dbQueryOne<{
+          total_clinics: number;
+          active_clinics: number;
+          trial_clinics: number;
+          paid_clinics: number;
+          total_users: number;
+        }>(
+          `SELECT
+             (SELECT COUNT(*)::int FROM clinics WHERE deleted_at IS NULL) AS total_clinics,
+             (SELECT COUNT(*)::int FROM clinics WHERE deleted_at IS NULL AND COALESCE(is_active, true) = true) AS active_clinics,
+             (SELECT COUNT(*)::int FROM clinics WHERE deleted_at IS NULL AND (plan IS NULL OR plan = 'trial')) AS trial_clinics,
+             (SELECT COUNT(*)::int FROM clinics WHERE deleted_at IS NULL AND plan IS NOT NULL AND plan NOT IN ('trial', 'free')) AS paid_clinics,
+             (SELECT COUNT(*)::int FROM users WHERE deleted_at IS NULL) AS total_users`,
+          [],
+        ),
+        dbQuery<{ plan: string; count: number }>(
+          `SELECT COALESCE(plan, 'trial') AS plan, COUNT(*)::int AS count
+           FROM clinics WHERE deleted_at IS NULL
+           GROUP BY COALESCE(plan, 'trial')
+           ORDER BY count DESC`,
+          [],
+        ),
+      ]);
+      return res.json({
+        total_clinics: Number(summary?.total_clinics ?? 0),
+        active_clinics: Number(summary?.active_clinics ?? 0),
+        trial_clinics: Number(summary?.trial_clinics ?? 0),
+        paid_clinics: Number(summary?.paid_clinics ?? 0),
+        total_users: Number(summary?.total_users ?? 0),
+        plan_distribution: planRows.map((r) => ({ plan: r.plan, count: Number(r.count) })),
+      });
+    }
+
     const [clinicsResult, usersResult] = await Promise.all([
-      supabaseAdmin.from("clinics").select("id, plan, is_active"),
+      supabaseAdmin.from("clinics").select("id, plan, is_active").is("deleted_at", null).limit(5000),
       supabaseAdmin.from("users").select("id", { count: "exact", head: true }),
     ]);
     if (clinicsResult.error) throw clinicsResult.error;
@@ -53,15 +89,18 @@ adminRouter.get("/stats", async (_req, res, next) => {
     next(error);
   }
 });
-adminRouter.get("/clinics", async (_req, res, next) => {
+adminRouter.get("/clinics", async (req, res, next) => {
   try {
-    const { data, error } = await supabaseAdmin
+    const page = Math.max(1, parseInt(String(req.query.page || "1"), 10) || 1);
+    const limit = Math.max(1, Math.min(parseInt(String(req.query.limit || "100"), 10) || 100, 200));
+    const offset = (page - 1) * limit;
+    const { data, count, error } = await supabaseAdmin
       .from("clinics")
-      .select("*")
+      .select("*", { count: "exact" })
       .order("created_at", { ascending: false })
-      .limit(1000);
+      .range(offset, offset + limit - 1);
     if (error) throw error;
-    res.json({ data: data || [] });
+    res.json({ data: data || [], pagination: { page, limit, total: count ?? (data?.length || 0) } });
   } catch (error) {
     next(error);
   }
@@ -137,17 +176,21 @@ adminRouter.patch("/clinics/:id/status", async (req, res, next) => {
     next(error);
   }
 });
-adminRouter.get("/users", async (_req, res, next) => {
+adminRouter.get("/users", async (req, res, next) => {
   try {
-    const { data, error } = await supabaseAdmin
+    const page = Math.max(1, parseInt(String(req.query.page || "1"), 10) || 1);
+    const limit = Math.max(1, Math.min(parseInt(String(req.query.limit || "100"), 10) || 100, 200));
+    const offset = (page - 1) * limit;
+    const { data, count, error } = await supabaseAdmin
       .from("users")
       .select(
         "id, full_name, phone, role, clinic_id, created_at, clinics(name)",
+        { count: "exact" },
       )
       .order("created_at", { ascending: false })
-      .limit(1000);
+      .range(offset, offset + limit - 1);
     if (error) throw error;
-    res.json({ data: data || [] });
+    res.json({ data: data || [], pagination: { page, limit, total: count ?? (data?.length || 0) } });
   } catch (error) {
     next(error);
   }

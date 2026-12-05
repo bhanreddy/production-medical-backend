@@ -13,30 +13,25 @@ export async function settleCloudBalance(input: {
   note?: string;
 }) {
   const table = input.kind === "customer" ? "customers" : "suppliers";
-  const [identity] = await queryRaw(
-    `SELECT id FROM ${table} WHERE (_local_id=? OR id::text=?) AND clinic_id=? AND deleted_at IS NULL`,
+  const [party] = await queryRaw(
+    `SELECT * FROM ${table} WHERE (_local_id=? OR id::text=?) AND clinic_id=? AND deleted_at IS NULL FOR UPDATE`,
     [input.partyId, input.partyId, input.clinicId],
   );
-  if (!identity) throw new AppError(404, "Account not found");
-  const invoices =
-    input.kind === "customer"
-      ? await queryRaw(
-          "SELECT * FROM sales WHERE clinic_id=? AND customer_id=? AND deleted_at IS NULL AND is_return=false AND balance_due>0 ORDER BY created_at, id FOR UPDATE",
-          [input.clinicId, identity.id],
-        )
-      : await queryRaw(
-          "SELECT * FROM purchases WHERE clinic_id=? AND supplier_id=? AND deleted_at IS NULL AND net_amount>paid_amount ORDER BY created_at, id FOR UPDATE",
-          [input.clinicId, identity.id],
-        );
-  const party = await queryOne(table, "id=? AND clinic_id=?", [
-    identity.id,
-    input.clinicId,
-  ]);
   if (!party)
     throw new AppError(
       404,
       `${input.kind === "customer" ? "Customer" : "Supplier"} not found`,
     );
+  const invoices =
+    input.kind === "customer"
+      ? await queryRaw(
+          "SELECT * FROM sales WHERE clinic_id=? AND customer_id=? AND deleted_at IS NULL AND is_return=false AND balance_due>0 ORDER BY created_at, id FOR UPDATE",
+          [input.clinicId, party.id],
+        )
+      : await queryRaw(
+          "SELECT * FROM purchases WHERE clinic_id=? AND supplier_id=? AND deleted_at IS NULL AND net_amount>paid_amount ORDER BY created_at, id FOR UPDATE",
+          [input.clinicId, party.id],
+        );
   const amount = Money.round2(input.amount);
   const outstanding = Money.round2(Number(party.outstanding_balance || 0));
   if (!Number.isFinite(amount) || amount <= 0)

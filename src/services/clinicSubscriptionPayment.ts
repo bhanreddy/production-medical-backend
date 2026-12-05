@@ -1,4 +1,5 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
+import { dbQueryOne, isPostgresActive, withDbTransaction, dbExecute } from '../lib/repo';
 
 export function amountPaiseForClinicPlan(
   plan: { price_monthly: number | string; price_annual: number | string },
@@ -35,19 +36,52 @@ export async function finalizeClinicPhonePePayment(
   providerOrderId: string | null,
   amountInr: number
 ): Promise<{ alreadyDone: boolean }> {
-  const { data: existing } = await admin
-    .from('clinic_subscriptions')
-    .select('id, status')
-    .eq('id', row.id)
-    .single();
+  const { startIso, endIso } = computeClinicBillingPeriodEndIso(row.billing_cycle);
+  const paidAtIso = new Date().toISOString();
 
-  if (existing?.status === 'active') {
-    return { alreadyDone: true };
+  // Prefer native atomic PostgreSQL transaction with conditional update + ON CONFLICT DO NOTHING
+  if (isPostgresActive()) {
+    return await withDbTransaction(async () => {
+      const locked = await dbQueryOne<{ id: string; status: string }>(
+        `SELECT id, status FROM clinic_subscriptions WHERE id = ? FOR UPDATE`,
+        [row.id]
+      );
+      if (locked?.status === 'active') {
+        return { alreadyDone: true };
+      }
+
+      const upd = await dbExecute(
+        `UPDATE clinic_subscriptions
+         SET status = 'active',
+             current_period_start = ?,
+             current_period_end = ?,
+             payment_provider_order_id = ?
+         WHERE id = ? AND status != 'active'`,
+        [startIso, endIso, providerOrderId, row.id]
+      );
+      if (upd.changes === 0) {
+        return { alreadyDone: true };
+      }
+
+      await dbExecute(
+        `UPDATE clinics SET plan = ?, updated_at = ? WHERE id = ?`,
+        [row.plan_name, paidAtIso, row.clinic_id]
+      );
+
+      await dbExecute(
+        `INSERT INTO subscription_invoices (
+          clinic_id, subscription_id, razorpay_invoice_id, razorpay_payment_id, amount, status, paid_at
+        ) VALUES (?, ?, ?, ?, ?, 'paid', ?)
+        ON CONFLICT (razorpay_payment_id) WHERE razorpay_payment_id IS NOT NULL DO NOTHING`,
+        [row.clinic_id, row.id, merchantOrderId, transactionId, amountInr, paidAtIso]
+      );
+
+      return { alreadyDone: false };
+    });
   }
 
-  const { startIso, endIso } = computeClinicBillingPeriodEndIso(row.billing_cycle);
-
-  const { error: updErr } = await admin
+  // Supabase fallback (conditional update guard + unique error swallow on duplicate payment_id)
+  const { data: updatedRows, error: updErr } = await admin
     .from('clinic_subscriptions')
     .update({
       status: 'active',
@@ -55,28 +89,31 @@ export async function finalizeClinicPhonePePayment(
       current_period_end: endIso,
       payment_provider_order_id: providerOrderId,
     })
-    .eq('id', row.id);
+    .eq('id', row.id)
+    .neq('status', 'active')
+    .select('id');
 
   if (updErr) throw updErr;
-
-  const { data: invDup } = await admin
-    .from('subscription_invoices')
-    .select('id')
-    .eq('razorpay_payment_id', transactionId)
-    .maybeSingle();
-
-  if (!invDup) {
-    const { error: invErr } = await admin.from('subscription_invoices').insert({
-      clinic_id: row.clinic_id,
-      subscription_id: row.id,
-      razorpay_invoice_id: merchantOrderId,
-      razorpay_payment_id: transactionId,
-      amount: amountInr,
-      status: 'paid',
-      paid_at: new Date().toISOString(),
-    });
-    if (invErr) throw invErr;
+  if (!updatedRows || updatedRows.length === 0) {
+    return { alreadyDone: true };
   }
+
+  const { error: clinicPlanErr } = await admin
+    .from('clinics')
+    .update({ plan: row.plan_name, updated_at: paidAtIso })
+    .eq('id', row.clinic_id);
+  if (clinicPlanErr) throw clinicPlanErr;
+
+  const { error: invErr } = await admin.from('subscription_invoices').insert({
+    clinic_id: row.clinic_id,
+    subscription_id: row.id,
+    razorpay_invoice_id: merchantOrderId,
+    razorpay_payment_id: transactionId,
+    amount: amountInr,
+    status: 'paid',
+    paid_at: paidAtIso,
+  });
+  if (invErr && (invErr as any).code !== '23505') throw invErr;
 
   return { alreadyDone: false };
 }

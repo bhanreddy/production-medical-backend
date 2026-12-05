@@ -1,6 +1,6 @@
 // inventoryClassificationEngine.ts — ABC, Movement Velocity, Days of Cover, Ageing & Dead Stock Engine
-import { localDb } from '../../local-db';
 import { v4 as uuidv4 } from 'uuid';
+import { dbExecute, dbMutate, dbQuery, dbQueryOne, withDbTransaction } from '../../lib/repo';
 import { ABCClass, MovementClass } from '../../domain/inventoryTypes';
 
 export interface ClassificationMetric {
@@ -31,12 +31,12 @@ export interface AgeingBucketSummary {
 
 export class InventoryClassificationEngine {
   /**
-   * Compute and cache ABC & Movement Velocity classifications for an organization/store
+   * Compute and cleanly upsert ABC & Movement Velocity classifications strictly within organizationId.
    */
-  static computeClassifications(params: {
+  static async computeClassifications(params: {
     organizationId: string;
     storeId?: string | null;
-  }): ClassificationMetric[] {
+  }): Promise<ClassificationMetric[]> {
     const { organizationId, storeId = null } = params;
     const now = new Date();
     const nowIso = now.toISOString();
@@ -45,56 +45,59 @@ export class InventoryClassificationEngine {
     const thirtyDaysAgo = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000).toISOString();
     const sevenDaysAgo = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000).toISOString();
 
-    // 1. Fetch all medicines and their sales over the last 90 days
+    // 1. Fetch tenant sales velocity over last 90 days (GROUP BY strict for PG)
     let salesQuery = `
       SELECT si.medicine_id,
-             m.name as medicine_name,
+             m.name AS medicine_name,
              m.category,
-             COALESCE(SUM(CASE WHEN s.sale_date >= ? THEN si.base_quantity ELSE 0 END), 0) as units_7d,
-             COALESCE(SUM(CASE WHEN s.sale_date >= ? THEN si.base_quantity ELSE 0 END), 0) as units_30d,
-             COALESCE(SUM(si.base_quantity), 0) as units_90d,
-             COALESCE(SUM(si.taxable_amount_paise + si.tax_amount_paise), 0) as value_paise_90d,
-             MAX(s.sale_date) as last_sale_date
+             COALESCE(SUM(CASE WHEN s.sale_date >= ? THEN COALESCE(si.base_quantity, si.quantity) ELSE 0 END), 0) AS units_7d,
+             COALESCE(SUM(CASE WHEN s.sale_date >= ? THEN COALESCE(si.base_quantity, si.quantity) ELSE 0 END), 0) AS units_30d,
+             COALESCE(SUM(COALESCE(si.base_quantity, si.quantity)), 0) AS units_90d,
+             COALESCE(SUM(COALESCE(si.taxable_amount_paise, 0) + COALESCE(si.tax_amount_paise, 0)), 0) AS value_paise_90d,
+             MAX(s.sale_date) AS last_sale_date
       FROM sale_items si
       JOIN sales s ON (s.id = si.sale_id OR s._local_id = si.sale_id) AND (s.is_return = 0 OR s.is_return IS NULL)
       JOIN medicines m ON (m.id = si.medicine_id OR m._local_id = si.medicine_id)
-      WHERE s.organization_id = ? AND s.sale_date >= ?
+      WHERE s.organization_id = ? AND s.sale_date >= ? AND s._deleted = 0 AND si._deleted = 0
     `;
     const salesParams: any[] = [sevenDaysAgo, thirtyDaysAgo, organizationId, ninetyDaysAgo];
 
     if (storeId) {
-      salesQuery += ` AND (s.store_id = ? OR s.store_id IS NULL)`;
+      salesQuery += ' AND (s.store_id = ? OR s.store_id IS NULL)';
       salesParams.push(storeId);
     }
-    salesQuery += ` GROUP BY si.medicine_id`;
+    salesQuery += ' GROUP BY si.medicine_id, m.name, m.category';
 
-    const salesRows: any[] = localDb.prepare(salesQuery).all(...salesParams);
+    const salesRows = await dbQuery<any>(salesQuery, salesParams);
     const salesMap = new Map<string, any>();
     for (const r of salesRows) {
       salesMap.set(r.medicine_id, r);
     }
 
-    // 2. Fetch all active medicines in the organization
-    const allMedicines: any[] = localDb
-      .prepare('SELECT id, name, category FROM medicines WHERE (_deleted = 0 OR _deleted IS NULL) AND (is_active = 1 OR is_active IS NULL)')
-      .all();
+    // 2. Fetch active medicines scoped strictly to this organization
+    const allMedicines = await dbQuery<any>(
+      `SELECT id, name, category FROM medicines m
+       WHERE (m.organization_id = ? OR (m.organization_id IS NULL AND m.clinic_id IN (SELECT clinic_id FROM stores WHERE organization_id = ? AND _deleted = 0)))
+         AND m._deleted = 0 AND m.is_active = 1`,
+      [organizationId, organizationId],
+    );
 
     // 3. Fetch current stock availability per medicine
     let stockQuery = `
-      SELECT ip.medicine_id, 
-             COALESCE(SUM(ip.quantity_on_hand), 0) as total_on_hand,
-             COALESCE(SUM(ip.quantity_available), 0) as total_available
+      SELECT ip.medicine_id,
+             COALESCE(SUM(ip.quantity_on_hand), 0) AS total_on_hand,
+             COALESCE(SUM(ip.quantity_available), 0) AS total_available
       FROM inventory_positions ip
-      WHERE ip.organization_id = ?
+      WHERE ip.organization_id = ? AND ip._deleted = 0
     `;
     const stockParams: any[] = [organizationId];
     if (storeId) {
-      stockQuery += ` AND ip.store_id = ?`;
+      stockQuery += ' AND ip.store_id = ?';
       stockParams.push(storeId);
     }
-    stockQuery += ` GROUP BY ip.medicine_id`;
+    stockQuery += ' GROUP BY ip.medicine_id';
 
-    const stockRows: any[] = localDb.prepare(stockQuery).all(...stockParams);
+    const stockRows = await dbQuery<any>(stockQuery, stockParams);
     const stockMap = new Map<string, { onHand: number; available: number }>();
     for (const s of stockRows) {
       stockMap.set(s.medicine_id, {
@@ -103,15 +106,10 @@ export class InventoryClassificationEngine {
       });
     }
 
-    // 4. Calculate metrics per medicine
-    const totalOrgSalesValue90d = salesRows.reduce(
-      (sum, r) => sum + Number(r.value_paise_90d || 0),
-      0
-    );
-
-    // Sort by 90d value desc for ABC calculation
+    // 4. ABC calculation
+    const totalOrgSalesValue90d = salesRows.reduce((sum, r) => sum + Number(r.value_paise_90d || 0), 0);
     const sortedMedSales = [...salesRows].sort(
-      (a, b) => Number(b.value_paise_90d || 0) - Number(a.value_paise_90d || 0)
+      (a, b) => Number(b.value_paise_90d || 0) - Number(a.value_paise_90d || 0),
     );
 
     let cumulativeValue = 0;
@@ -119,151 +117,171 @@ export class InventoryClassificationEngine {
     for (const item of sortedMedSales) {
       cumulativeValue += Number(item.value_paise_90d || 0);
       const pct = totalOrgSalesValue90d > 0 ? (cumulativeValue / totalOrgSalesValue90d) * 100 : 100;
-      if (pct <= 70) {
-        abcMap.set(item.medicine_id, 'A');
-      } else if (pct <= 90) {
-        abcMap.set(item.medicine_id, 'B');
-      } else {
-        abcMap.set(item.medicine_id, 'C');
-      }
+      if (pct <= 70) abcMap.set(item.medicine_id, 'A');
+      else if (pct <= 90) abcMap.set(item.medicine_id, 'B');
+      else abcMap.set(item.medicine_id, 'C');
     }
 
     const results: ClassificationMetric[] = [];
 
-    for (const med of allMedicines) {
-      const sales = salesMap.get(med.id);
-      const stock = stockMap.get(med.id) || { onHand: 0, available: 0 };
+    await withDbTransaction(async () => {
+      for (const med of allMedicines) {
+        const sales = salesMap.get(med.id);
+        const stock = stockMap.get(med.id) || { onHand: 0, available: 0 };
 
-      const units7d = Number(sales?.units_7d || 0);
-      const units30d = Number(sales?.units_30d || 0);
-      const units90d = Number(sales?.units_90d || 0);
-      const value90d = Number(sales?.value_paise_90d || 0);
+        const units7d = Number(sales?.units_7d || 0);
+        const units30d = Number(sales?.units_30d || 0);
+        const units90d = Number(sales?.units_90d || 0);
+        const value90d = Number(sales?.value_paise_90d || 0);
 
-      const avgDaily7d = Number((units7d / 7).toFixed(4));
-      const avgDaily30d = Number((units30d / 30).toFixed(4));
-      const avgDaily90d = Number((units90d / 90).toFixed(4));
+        const avgDaily7d = Number((units7d / 7).toFixed(4));
+        const avgDaily30d = Number((units30d / 30).toFixed(4));
+        const avgDaily90d = Number((units90d / 90).toFixed(4));
 
-      // Use 30d daily sales as primary velocity demand baseline
-      const primaryDailyDemand = avgDaily30d > 0 ? avgDaily30d : avgDaily90d;
-      const daysOfCover =
-        primaryDailyDemand > 0
-          ? Number((stock.available / primaryDailyDemand).toFixed(1))
-          : stock.available > 0
-          ? 999.0
-          : 0.0;
+        const primaryDailyDemand = avgDaily30d > 0 ? avgDaily30d : avgDaily90d;
+        const daysOfCover =
+          primaryDailyDemand > 0
+            ? Number((stock.available / primaryDailyDemand).toFixed(1))
+            : stock.available > 0
+              ? 999.0
+              : 0.0;
 
-      // Last sale date & days since
-      const lastSaleDate = sales?.last_sale_date || null;
-      let daysSinceLastSale = 999;
-      if (lastSaleDate) {
-        const diffMs = now.getTime() - new Date(lastSaleDate).getTime();
-        daysSinceLastSale = Math.max(0, Math.floor(diffMs / (1000 * 60 * 60 * 24)));
-      }
+        const lastSaleDate = sales?.last_sale_date ? new Date(sales.last_sale_date).toISOString() : null;
+        let daysSinceLastSale = 999;
+        if (lastSaleDate) {
+          const diffMs = now.getTime() - new Date(lastSaleDate).getTime();
+          daysSinceLastSale = Math.max(0, Math.floor(diffMs / (1000 * 60 * 60 * 24)));
+        }
 
-      // Movement Classification
-      let movementClass: MovementClass = 'NORMAL';
-      if (stock.available > 0 && daysSinceLastSale > 180 && units90d === 0) {
-        movementClass = 'DEAD_STOCK';
-      } else if (stock.available > 0 && daysSinceLastSale > 90 && units90d === 0) {
-        movementClass = 'NON_MOVING';
-      } else if (primaryDailyDemand >= 5) {
-        movementClass = 'FAST_MOVING';
-      } else if (primaryDailyDemand > 0 && primaryDailyDemand < 1) {
-        movementClass = 'SLOW_MOVING';
-      } else if (primaryDailyDemand >= 1 && primaryDailyDemand < 5) {
-        movementClass = 'NORMAL';
-      } else if (stock.available === 0 && units90d === 0) {
-        movementClass = 'NON_MOVING';
-      }
+        let movementClass: MovementClass = 'NORMAL';
+        if (stock.available > 0 && daysSinceLastSale > 180 && units90d === 0) {
+          movementClass = 'DEAD_STOCK';
+        } else if (stock.available > 0 && daysSinceLastSale > 90 && units90d === 0) {
+          movementClass = 'NON_MOVING';
+        } else if (primaryDailyDemand >= 5) {
+          movementClass = 'FAST_MOVING';
+        } else if (primaryDailyDemand > 0 && primaryDailyDemand < 1) {
+          movementClass = 'SLOW_MOVING';
+        } else if (primaryDailyDemand >= 1 && primaryDailyDemand < 5) {
+          movementClass = 'NORMAL';
+        } else if (stock.available === 0 && units90d === 0) {
+          movementClass = 'NON_MOVING';
+        }
 
-      const abcClass = abcMap.get(med.id) || 'C';
+        const abcClass = abcMap.get(med.id) || 'C';
 
-      results.push({
-        medicineId: med.id,
-        medicineName: med.name,
-        category: med.category,
-        storeId,
-        abcClass,
-        movementClass,
-        avgDailySales7d: avgDaily7d,
-        avgDailySales30d: avgDaily30d,
-        avgDailySales90d: avgDaily90d,
-        daysOfCover,
-        availableStock: stock.available,
-        onHandStock: stock.onHand,
-        totalSalesValuePaise90d: value90d,
-        daysSinceLastSale,
-        lastSaleDate,
-      });
-
-      // Upsert into inventory_classifications cache
-      const classId = uuidv4();
-      localDb
-        .prepare(
-          `INSERT OR REPLACE INTO inventory_classifications (
-            id, _local_id, organization_id, store_id, warehouse_id,
-            medicine_id, abc_class, movement_class, avg_daily_sales_7d,
-            avg_daily_sales_30d, avg_daily_sales_90d, days_of_stock_cover,
-            last_sale_date, days_since_last_sale, total_sales_units_90d,
-            total_sales_value_paise_90d, computed_at, created_at, updated_at, _updated_at
-          ) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-        )
-        .run(
-          classId,
-          classId,
-          organizationId,
+        results.push({
+          medicineId: med.id,
+          medicineName: med.name,
+          category: med.category,
           storeId,
-          med.id,
           abcClass,
           movementClass,
-          avgDaily7d,
-          avgDaily30d,
-          avgDaily90d,
+          avgDailySales7d: avgDaily7d,
+          avgDailySales30d: avgDaily30d,
+          avgDailySales90d: avgDaily90d,
           daysOfCover,
-          lastSaleDate,
+          availableStock: stock.available,
+          onHandStock: stock.onHand,
+          totalSalesValuePaise90d: value90d,
           daysSinceLastSale,
-          units90d,
-          value90d,
-          nowIso,
-          nowIso,
-          nowIso,
-          nowIso
+          lastSaleDate,
+        });
+
+        // Deterministic upsert by (organization_id, store_id, medicine_id) — never create duplicate snapshot rows
+        const existingSnap = await dbQueryOne<{ id: string }>(
+          storeId
+            ? 'SELECT id FROM inventory_classifications WHERE organization_id = ? AND store_id = ? AND medicine_id = ? LIMIT 1'
+            : 'SELECT id FROM inventory_classifications WHERE organization_id = ? AND store_id IS NULL AND medicine_id = ? LIMIT 1',
+          storeId ? [organizationId, storeId, med.id] : [organizationId, med.id],
         );
-    }
+
+        if (existingSnap) {
+          await dbExecute(
+            `UPDATE inventory_classifications
+             SET abc_class = ?, movement_class = ?, avg_daily_sales_7d = ?, avg_daily_sales_30d = ?,
+                 avg_daily_sales_90d = ?, days_of_stock_cover = ?, last_sale_date = ?,
+                 days_since_last_sale = ?, total_sales_units_90d = ?, total_sales_value_paise_90d = ?,
+                 computed_at = ?, updated_at = ?
+             WHERE id = ?`,
+            [
+              abcClass,
+              movementClass,
+              avgDaily7d,
+              avgDaily30d,
+              avgDaily90d,
+              daysOfCover,
+              lastSaleDate,
+              daysSinceLastSale,
+              units90d,
+              value90d,
+              nowIso,
+              nowIso,
+              existingSnap.id,
+            ],
+          );
+        } else {
+          const classId = uuidv4();
+          await dbMutate({
+            table: 'inventory_classifications',
+            operation: 'INSERT',
+            data: {
+              id: classId,
+              _local_id: classId,
+              organization_id: organizationId,
+              store_id: storeId,
+              warehouse_id: null,
+              medicine_id: med.id,
+              abc_class: abcClass,
+              movement_class: movementClass,
+              avg_daily_sales_7d: avgDaily7d,
+              avg_daily_sales_30d: avgDaily30d,
+              avg_daily_sales_90d: avgDaily90d,
+              days_of_stock_cover: daysOfCover,
+              last_sale_date: lastSaleDate,
+              days_since_last_sale: daysSinceLastSale,
+              total_sales_units_90d: units90d,
+              total_sales_value_paise_90d: value90d,
+              computed_at: nowIso,
+              created_at: nowIso,
+              updated_at: nowIso,
+            },
+          });
+        }
+      }
+    });
 
     return results;
   }
 
-  /**
-   * Compute inventory ageing buckets (0-30, 31-60, 61-90, 91-180, 181-365, 365+ days)
-   */
-  static getAgeingAnalysis(params: {
+  static async getAgeingAnalysis(params: {
     organizationId: string;
     storeId?: string | null;
-  }): {
+  }): Promise<{
     buckets: AgeingBucketSummary[];
     totalStockCostPaise: number;
     totalStockMrpPaise: number;
-  } {
+  }> {
     const { organizationId, storeId = null } = params;
     const now = new Date();
 
     let query = `
-      SELECT mb.*, 
-             COALESCE(ip.quantity_on_hand, mb.quantity_remaining, 0) as pos_on_hand
+      SELECT mb.*,
+             COALESCE(ip.quantity_on_hand, mb.quantity_remaining, 0) AS pos_on_hand
       FROM medicine_batches mb
-      LEFT JOIN inventory_positions ip ON ip.batch_id = mb.id AND ip.organization_id = ?
-      WHERE (mb._deleted = 0 OR mb._deleted IS NULL) AND (mb.is_disposed = 0 OR mb.is_disposed IS NULL)
-        AND mb.quantity_remaining > 0 AND mb.organization_id = ?
+      LEFT JOIN inventory_positions ip ON ip.batch_id = mb.id AND ip.organization_id = ? AND ip._deleted = 0
+      WHERE mb._deleted = 0 AND (mb.is_disposed = 0 OR mb.is_disposed IS NULL)
+        AND mb.quantity_remaining > 0
+        AND (mb.organization_id = ? OR (mb.organization_id IS NULL AND mb.clinic_id IN (SELECT clinic_id FROM stores WHERE organization_id = ? AND _deleted = 0)))
     `;
-    const queryParams: any[] = [organizationId, organizationId];
+    const queryParams: any[] = [organizationId, organizationId, organizationId];
 
     if (storeId) {
-      query += ` AND (mb.store_id = ? OR ip.store_id = ?)`;
+      query += ' AND (mb.store_id = ? OR ip.store_id = ?)';
       queryParams.push(storeId, storeId);
     }
 
-    const batches: any[] = localDb.prepare(query).all(...queryParams);
+    const batches = await dbQuery<any>(query, queryParams);
 
     const bucketDefs = [
       { name: '0-30 days', min: 0, max: 30 },

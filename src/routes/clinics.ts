@@ -6,6 +6,20 @@ import sql from "../db";
 import { queryRaw } from "../lib/postgresDb";
 
 export const clinicsRouter = Router();
+const safeImageUrlSchema = z
+  .string()
+  .max(1500000)
+  .refine(
+    (val) =>
+      val === '' ||
+      /^https:\/\/.+/i.test(val) ||
+      /^http:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?\//i.test(val) ||
+      /^data:image\/(?:png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/i.test(val),
+    'Image must be an https URL or a PNG/JPEG/WEBP data URL',
+  )
+  .nullable()
+  .optional();
+
 const profileUpdate = z.object({
   name: z.string().trim().min(1).max(200).optional(),
   address: z.string().max(2000).nullable().optional(),
@@ -13,8 +27,8 @@ const profileUpdate = z.object({
   email: z.string().trim().email().or(z.literal('')).nullable().optional(),
   gstin: z.string().trim().length(15).or(z.literal('')).nullable().optional(),
   drug_licence_number: z.string().max(250).nullable().optional(),
-  logo_url: z.string().max(1500000).nullable().optional(),
-  signature_url: z.string().max(1500000).nullable().optional(),
+  logo_url: safeImageUrlSchema,
+  signature_url: safeImageUrlSchema,
   invoice_footer: z.string().max(2000).nullable().optional(),
   upi_vpa: z.string().trim().max(255).nullable().optional(),
 }).refine(value => Object.keys(value).length > 0, 'Choose at least one setting to update');

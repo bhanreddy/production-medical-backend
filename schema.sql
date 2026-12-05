@@ -191,23 +191,41 @@ CREATE INDEX IF NOT EXISTS idx_terminals_counter ON terminals(counter_id);
 -- USERS & ACCESS MAPPINGS
 -- ──────────────────────────────────────────
 CREATE TABLE IF NOT EXISTS users (
-  id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  supabase_id TEXT UNIQUE,
-  email       TEXT NOT NULL UNIQUE,
-  password    TEXT,
-  full_name   TEXT,
-  phone       TEXT,
-  role        TEXT NOT NULL CHECK (role IN ('SUPER_ADMIN','OWNER','PHARMACIST','CASHIER','DOCTOR','STAFF')),
-  created_at  TIMESTAMPTZ DEFAULT now(),
-  updated_at  TIMESTAMPTZ DEFAULT now(),
-  deleted_at  TIMESTAMPTZ
+  id                  UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  _local_id           TEXT UNIQUE,
+  supabase_id         TEXT UNIQUE,
+  email               TEXT UNIQUE,
+  password            TEXT,
+  full_name           TEXT,
+  phone               TEXT,
+  role                TEXT NOT NULL CHECK (role IN ('SUPER_ADMIN','OWNER','ADMIN','HQ_PROCUREMENT','REGIONAL_MANAGER','STORE_MANAGER','PHARMACIST','CASHIER','DOCTOR','STAFF','VIEWER')),
+  supervisor_pin_hash TEXT,
+  is_active           BOOLEAN DEFAULT true,
+  created_at          TIMESTAMPTZ DEFAULT now(),
+  updated_at          TIMESTAMPTZ DEFAULT now(),
+  deleted_at          TIMESTAMPTZ
 );
+
+CREATE TABLE IF NOT EXISTS user_refresh_tokens (
+  id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  jti             TEXT NOT NULL UNIQUE,
+  user_id         UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  family_id       UUID NOT NULL,
+  token_hash      TEXT NOT NULL,
+  expires_at      TIMESTAMPTZ NOT NULL,
+  revoked_at      TIMESTAMPTZ,
+  replaced_by_jti TEXT,
+  created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_user_refresh_tokens_user ON user_refresh_tokens(user_id);
+CREATE INDEX IF NOT EXISTS idx_user_refresh_tokens_family ON user_refresh_tokens(family_id);
+CREATE INDEX IF NOT EXISTS idx_user_refresh_tokens_expires ON user_refresh_tokens(expires_at);
 
 CREATE TABLE IF NOT EXISTS clinic_users (
   id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   clinic_id   UUID NOT NULL REFERENCES clinics(id) ON DELETE CASCADE,
   user_id     UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  role        TEXT NOT NULL CHECK (role IN ('OWNER','PHARMACIST','CASHIER','DOCTOR','STAFF')),
+  role        TEXT NOT NULL CHECK (role IN ('SUPER_ADMIN','OWNER','ADMIN','ORG_ADMIN','HQ_PROCUREMENT','REGIONAL_MANAGER','STORE_MANAGER','PHARMACIST','CASHIER','DOCTOR','STAFF','VIEWER')),
   is_active   BOOLEAN DEFAULT true,
   created_at  TIMESTAMPTZ DEFAULT now(),
   updated_at  TIMESTAMPTZ DEFAULT now(),
@@ -220,7 +238,7 @@ CREATE TABLE IF NOT EXISTS user_organization_access (
   _local_id       TEXT UNIQUE,
   user_id         UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   organization_id UUID NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
-  role            TEXT NOT NULL CHECK (role IN ('OWNER', 'REGIONAL_MANAGER', 'PHARMACIST', 'CASHIER', 'DOCTOR', 'STAFF', 'VIEWER')),
+  role            TEXT NOT NULL CHECK (role IN ('SUPER_ADMIN','OWNER','ADMIN','ORG_ADMIN','HQ_PROCUREMENT','REGIONAL_MANAGER','STORE_MANAGER','PHARMACIST','CASHIER','DOCTOR','STAFF','VIEWER')),
   is_active       BOOLEAN DEFAULT true,
   created_at      TIMESTAMPTZ DEFAULT now(),
   updated_at      TIMESTAMPTZ DEFAULT now(),
@@ -237,7 +255,7 @@ CREATE TABLE IF NOT EXISTS user_store_access (
   organization_id UUID NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
   store_id        UUID NOT NULL REFERENCES stores(id) ON DELETE CASCADE,
   counter_id      UUID REFERENCES counters(id) ON DELETE SET NULL,
-  role            TEXT NOT NULL CHECK (role IN ('STORE_MANAGER', 'PHARMACIST', 'CASHIER', 'DOCTOR', 'STAFF', 'VIEWER')),
+  role            TEXT NOT NULL CHECK (role IN ('SUPER_ADMIN','OWNER','ADMIN','ORG_ADMIN','HQ_PROCUREMENT','REGIONAL_MANAGER','STORE_MANAGER','PHARMACIST','CASHIER','DOCTOR','STAFF','VIEWER')),
   is_default      BOOLEAN DEFAULT false,
   is_active       BOOLEAN DEFAULT true,
   created_at      TIMESTAMPTZ DEFAULT now(),
@@ -653,7 +671,7 @@ CREATE TABLE IF NOT EXISTS supervisor_authorizations (
   store_id            UUID NOT NULL REFERENCES stores(id) ON DELETE CASCADE,
   counter_id          UUID REFERENCES counters(id) ON DELETE SET NULL,
   terminal_id         UUID REFERENCES terminals(id) ON DELETE SET NULL,
-  action_type         TEXT NOT NULL CHECK (action_type IN ('HIGH_DISCOUNT', 'PRICE_OVERRIDE', 'NEAR_EXPIRY_SALE', 'RETURN_OVERRIDE', 'SALE_CANCELLATION', 'BATCH_OVERRIDE')),
+  action_type         TEXT NOT NULL CHECK (action_type IN ('HIGH_DISCOUNT', 'PRICE_OVERRIDE', 'NEAR_EXPIRY_SALE', 'RETURN_OVERRIDE', 'SALE_CANCELLATION', 'BATCH_OVERRIDE', 'CREDIT_LIMIT_OVERRIDE')),
   requesting_user_id  UUID NOT NULL,
   authorizing_user_id UUID NOT NULL,
   entity_type         TEXT,
@@ -662,9 +680,14 @@ CREATE TABLE IF NOT EXISTS supervisor_authorizations (
   old_value           TEXT,
   new_value           TEXT,
   status              TEXT NOT NULL DEFAULT 'APPROVED' CHECK (status IN ('APPROVED', 'REJECTED', 'PENDING')),
-  created_at          TIMESTAMPTZ DEFAULT now()
+  expires_at          TIMESTAMPTZ,
+  consumed_at         TIMESTAMPTZ,
+  consumed_sale_id    UUID,
+  created_at          TIMESTAMPTZ DEFAULT now(),
+  deleted_at          TIMESTAMPTZ
 );
 CREATE INDEX IF NOT EXISTS idx_supervisor_auth_org_store ON supervisor_authorizations(organization_id, store_id, action_type, created_at);
+CREATE INDEX IF NOT EXISTS idx_sup_auth_lookup ON supervisor_authorizations(organization_id, store_id, status, consumed_at);
 
 -- ──────────────────────────────────────────
 -- PURCHASES & PURCHASE ITEMS
@@ -769,7 +792,8 @@ CREATE TABLE IF NOT EXISTS stock_ledger (
   organization_id           UUID REFERENCES organizations(id) ON DELETE CASCADE,
   store_id                  UUID REFERENCES stores(id) ON DELETE SET NULL,
   warehouse_id              UUID REFERENCES warehouses(id) ON DELETE SET NULL,
-  clinic_id                 UUID NOT NULL REFERENCES clinics(id) ON DELETE CASCADE,
+  location_type             TEXT,
+  clinic_id                 UUID REFERENCES clinics(id) ON DELETE CASCADE,
   medicine_id               UUID NOT NULL REFERENCES medicines(id) ON DELETE CASCADE,
   batch_id                  UUID REFERENCES medicine_batches(id) ON DELETE SET NULL,
   movement_type             TEXT NOT NULL CHECK (
@@ -779,8 +803,21 @@ CREATE TABLE IF NOT EXISTS stock_ledger (
                                 'SALE_RETURN',
                                 'PURCHASE_RECEIPT',
                                 'PURCHASE_RETURN',
+                                'GRN_RECEIPT',
                                 'TRANSFER_OUT',
                                 'TRANSFER_IN',
+                                'TRANSFER_RESERVE',
+                                'TRANSFER_RESERVATION_RELEASE',
+                                'TRANSFER_DAMAGE',
+                                'TRANSFER_DAMAGE_WRITEOFF',
+                                'TRANSFER_SHORTAGE',
+                                'TRANSFER_SHORTAGE_REVERSAL',
+                                'TRANSFER_SHORTAGE_WRITEOFF',
+                                'TRANSFER_EXCESS_ADJUSTMENT',
+                                'TRANSFER_VARIANCE_ADJUSTMENT',
+                                'RETURN_TRANSFER_OUT',
+                                'RETURN_TRANSFER_IN',
+                                'ADJUSTMENT',
                                 'ADJUSTMENT_PLUS',
                                 'ADJUSTMENT_MINUS',
                                 'DAMAGE',
@@ -788,6 +825,7 @@ CREATE TABLE IF NOT EXISTS stock_ledger (
                                 'DISPOSAL',
                                 'RECALL',
                                 'STOCKTAKE_CORRECTION',
+                                'RECONCILIATION_CORRECTION',
                                 'RESERVATION',
                                 'RESERVATION_RELEASE',
                                 'WAREHOUSE_RECEIPT',
@@ -796,7 +834,10 @@ CREATE TABLE IF NOT EXISTS stock_ledger (
                             ),
   quantity_delta            INTEGER NOT NULL,
   balance_after             INTEGER,
+  cost_per_unit             NUMERIC,
+  unit_cost_paise           BIGINT,
   reference_id              TEXT,
+  reference_type            TEXT,
   source_location_type      TEXT,
   source_location_id        UUID,
   destination_location_type TEXT,
@@ -805,6 +846,7 @@ CREATE TABLE IF NOT EXISTS stock_ledger (
   terminal_id               UUID REFERENCES terminals(id) ON DELETE SET NULL,
   notes                     TEXT,
   performed_by              UUID,
+  created_by                UUID,
   created_at                TIMESTAMPTZ NOT NULL DEFAULT now(),
   updated_at                TIMESTAMPTZ NOT NULL DEFAULT now(),
   deleted_at                TIMESTAMPTZ
@@ -1500,5 +1542,39 @@ CREATE TABLE IF NOT EXISTS inventory_classifications (
   created_at            TIMESTAMPTZ DEFAULT now(),
   updated_at            TIMESTAMPTZ DEFAULT now()
 );
+
+-- ──────────────────────────────────────────
+-- DURABLE BACKGROUND JOBS
+-- ──────────────────────────────────────────
+CREATE TABLE IF NOT EXISTS background_jobs (
+  id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  organization_id UUID,
+  clinic_id       UUID REFERENCES clinics(id) ON DELETE CASCADE,
+  job_type        TEXT NOT NULL,
+  payload         JSONB NOT NULL DEFAULT '{}'::jsonb,
+  status          TEXT NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING', 'RUNNING', 'COMPLETED', 'FAILED')),
+  attempts        INTEGER NOT NULL DEFAULT 0,
+  max_attempts    INTEGER NOT NULL DEFAULT 3,
+  run_after       TIMESTAMPTZ NOT NULL DEFAULT now(),
+  last_error      TEXT,
+  result          JSONB,
+  created_by      UUID,
+  created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+  completed_at    TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_background_jobs_pending ON background_jobs(status, run_after) WHERE status IN ('PENDING', 'RUNNING');
+CREATE INDEX IF NOT EXISTS idx_background_jobs_clinic ON background_jobs(clinic_id, created_at DESC);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_inventory_positions_unique_slot
+  ON inventory_positions(
+    organization_id,
+    location_type,
+    COALESCE(store_id, '00000000-0000-0000-0000-000000000000'::uuid),
+    COALESCE(warehouse_id, '00000000-0000-0000-0000-000000000000'::uuid),
+    medicine_id,
+    batch_id
+  )
+  WHERE deleted_at IS NULL;
 
 

@@ -1,8 +1,8 @@
 // orderEventService.ts — Immutable Order Audit Timeline & Event Dispatcher
-import { localDb } from '../../local-db';
-import { localMutate } from '../../lib/localMutate';
+import { dbMutate, dbQuery } from '../../lib/repo';
 import { v4 as uuidv4 } from 'uuid';
 import { OrderEvent, OrderEventType } from '../../domain/orderTypes';
+import { logger } from '../../lib/logger';
 
 export type OrderEventHandler = (event: OrderEvent) => void | Promise<void>;
 
@@ -22,7 +22,7 @@ export class OrderEventService {
   /**
    * Log an immutable order event and notify subscribers
    */
-  static logEvent(params: {
+  static async logEvent(params: {
     orderId: string;
     fulfilmentId?: string | null;
     organizationId: string;
@@ -33,7 +33,7 @@ export class OrderEventService {
     actorName?: string | null;
     details?: Record<string, any>;
     notes?: string | null;
-  }): OrderEvent {
+  }): Promise<OrderEvent> {
     const {
       orderId,
       fulfilmentId = null,
@@ -51,7 +51,7 @@ export class OrderEventService {
     const nowIso = new Date().toISOString();
     const detailsJson = JSON.stringify(details);
 
-    localMutate({
+    await dbMutate({
       table: 'order_events',
       operation: 'INSERT',
       data: {
@@ -90,10 +90,10 @@ export class OrderEventService {
     for (const sub of this.subscribers) {
       try {
         Promise.resolve(sub(event)).catch(err => {
-          console.error(`[OrderEventService] Subscriber error on ${eventType}:`, err);
+          logger.error('[OrderEventService] Subscriber error', { eventType, message: err instanceof Error ? err.message : String(err) });
         });
       } catch (err) {
-        console.error(`[OrderEventService] Synchronous subscriber error:`, err);
+        logger.error('[OrderEventService] Synchronous subscriber error', { message: err instanceof Error ? err.message : String(err) });
       }
     }
 
@@ -103,14 +103,13 @@ export class OrderEventService {
   /**
    * Fetch complete chronological timeline for an order
    */
-  static getTimeline(orderId: string, organizationId: string): OrderEvent[] {
-    const rows: any[] = localDb
-      .prepare(
-        `SELECT * FROM order_events 
-         WHERE order_id = ? AND organization_id = ? 
-         ORDER BY created_at ASC`
-      )
-      .all(orderId, organizationId);
+  static async getTimeline(orderId: string, organizationId: string): Promise<OrderEvent[]> {
+    const rows = await dbQuery<any>(
+      `SELECT * FROM order_events 
+       WHERE order_id = ? AND organization_id = ? 
+       ORDER BY created_at ASC`,
+      [orderId, organizationId]
+    );
 
     return rows.map(r => ({
       ...r,

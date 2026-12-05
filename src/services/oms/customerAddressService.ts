@@ -1,6 +1,5 @@
 // customerAddressService.ts — Customer Address Management Service
-import { localDb } from '../../local-db';
-import { localMutate } from '../../lib/localMutate';
+import { dbExecute, dbMutate, dbQuery, dbQueryOne, withDbTransaction } from '../../lib/repo';
 import { v4 as uuidv4 } from 'uuid';
 import { CustomerAddress } from '../../domain/orderTypes';
 import { AppError } from '../../lib/appError';
@@ -9,14 +8,13 @@ export class CustomerAddressService {
   /**
    * Get all addresses for a customer within an organization
    */
-  static getCustomerAddresses(organizationId: string, customerId: string): CustomerAddress[] {
-    const rows: any[] = localDb
-      .prepare(
-        `SELECT * FROM customer_addresses 
-         WHERE organization_id = ? AND customer_id = ? AND _deleted = 0 AND (deleted_at IS NULL)
-         ORDER BY is_default DESC, created_at DESC`
-      )
-      .all(organizationId, customerId);
+  static async getCustomerAddresses(organizationId: string, customerId: string): Promise<CustomerAddress[]> {
+    const rows = await dbQuery<any>(
+      `SELECT * FROM customer_addresses 
+       WHERE organization_id = ? AND customer_id = ? AND _deleted = 0 AND (deleted_at IS NULL)
+       ORDER BY is_default DESC, created_at DESC`,
+      [organizationId, customerId]
+    );
 
     return rows.map(r => ({
       ...r,
@@ -29,13 +27,12 @@ export class CustomerAddressService {
   /**
    * Get a single address by ID
    */
-  static getAddressById(addressId: string, organizationId: string): CustomerAddress | null {
-    const row: any = localDb
-      .prepare(
-        `SELECT * FROM customer_addresses 
-         WHERE (id = ? OR _local_id = ?) AND organization_id = ? AND _deleted = 0 AND (deleted_at IS NULL)`
-      )
-      .get(addressId, addressId, organizationId);
+  static async getAddressById(addressId: string, organizationId: string): Promise<CustomerAddress | null> {
+    const row = await dbQueryOne<any>(
+      `SELECT * FROM customer_addresses 
+       WHERE (id = ? OR _local_id = ?) AND organization_id = ? AND _deleted = 0 AND (deleted_at IS NULL)`,
+      [addressId, addressId, organizationId]
+    );
 
     if (!row) return null;
 
@@ -50,7 +47,7 @@ export class CustomerAddressService {
   /**
    * Create or update a customer address
    */
-  static saveAddress(params: {
+  static async saveAddress(params: {
     id?: string;
     organizationId: string;
     customerId: string;
@@ -69,7 +66,7 @@ export class CustomerAddressService {
     longitude?: number;
     isDefault?: boolean;
     deliveryInstructions?: string;
-  }): CustomerAddress {
+  }): Promise<CustomerAddress> {
     const {
       id = uuidv4(),
       organizationId,
@@ -101,77 +98,89 @@ export class CustomerAddressService {
       throw new AppError(400, 'Complete address (line 1, city, state, pincode) is required', 'INVALID_ADDRESS');
     }
 
-    const nowIso = new Date().toISOString();
+    return withDbTransaction(async () => {
+      const cust = await dbQueryOne(
+        `SELECT id FROM customers WHERE (id = ? OR _local_id = ?) AND _deleted = 0
+           AND (organization_id = ? OR (organization_id IS NULL AND clinic_id IN (SELECT id FROM clinics WHERE organization_id = ?)))`,
+        [customerId, customerId, organizationId, organizationId]
+      );
+      if (!cust) {
+        throw new AppError(404, 'Customer not found in organization', 'CUSTOMER_NOT_FOUND');
+      }
 
-    // If setting as default, unset existing default
-    if (isDefault) {
-      localDb
-        .prepare(
+      const nowIso = new Date().toISOString();
+
+      // If setting as default, unset existing default
+      if (isDefault) {
+        await dbExecute(
           `UPDATE customer_addresses 
            SET is_default = 0, updated_at = ?, _updated_at = ?
-           WHERE organization_id = ? AND customer_id = ?`
-        )
-        .run(nowIso, nowIso, organizationId, customerId);
-    }
+           WHERE organization_id = ? AND customer_id = ?`,
+          [nowIso, nowIso, organizationId, customerId]
+        );
+      }
 
-    const existing: any = localDb
-      .prepare('SELECT id FROM customer_addresses WHERE (id = ? OR _local_id = ?) AND organization_id = ?')
-      .get(id, id, organizationId);
+      const existing = await dbQueryOne<{ id: string }>(
+        'SELECT id FROM customer_addresses WHERE (id = ? OR _local_id = ?) AND organization_id = ?',
+        [id, id, organizationId]
+      );
 
-    if (existing) {
-      localMutate({
-        table: 'customer_addresses',
-        operation: 'UPDATE',
-        data: {
-          id: existing.id,
-          label,
-          recipient_name: recipientName,
-          phone,
-          address_line_1: addressLine1,
-          address_line_2: addressLine2,
-          locality,
-          city,
-          state,
-          state_code: stateCode,
-          pincode,
-          landmark,
-          latitude,
-          longitude,
-          is_default: isDefault ? 1 : 0,
-          delivery_instructions: deliveryInstructions,
-          updated_at: nowIso,
-        },
-      });
-    } else {
-      localMutate({
-        table: 'customer_addresses',
-        operation: 'INSERT',
-        data: {
-          id,
-          _local_id: id,
-          organization_id: organizationId,
-          customer_id: customerId,
-          label,
-          recipient_name: recipientName,
-          phone,
-          address_line_1: addressLine1,
-          address_line_2: addressLine2,
-          locality,
-          city,
-          state,
-          state_code: stateCode,
-          pincode,
-          landmark,
-          latitude,
-          longitude,
-          is_default: isDefault ? 1 : 0,
-          delivery_instructions: deliveryInstructions,
-          created_at: nowIso,
-          updated_at: nowIso,
-        },
-      });
-    }
+      if (existing) {
+        await dbMutate({
+          table: 'customer_addresses',
+          operation: 'UPDATE',
+          data: {
+            id: existing.id,
+            label,
+            recipient_name: recipientName,
+            phone,
+            address_line_1: addressLine1,
+            address_line_2: addressLine2,
+            locality,
+            city,
+            state,
+            state_code: stateCode,
+            pincode,
+            landmark,
+            latitude,
+            longitude,
+            is_default: isDefault ? 1 : 0,
+            delivery_instructions: deliveryInstructions,
+            updated_at: nowIso,
+          },
+          whereScope: { organization_id: organizationId },
+        });
+      } else {
+        await dbMutate({
+          table: 'customer_addresses',
+          operation: 'INSERT',
+          data: {
+            id,
+            _local_id: id,
+            organization_id: organizationId,
+            customer_id: customerId,
+            label,
+            recipient_name: recipientName,
+            phone,
+            address_line_1: addressLine1,
+            address_line_2: addressLine2,
+            locality,
+            city,
+            state,
+            state_code: stateCode,
+            pincode,
+            landmark,
+            latitude,
+            longitude,
+            is_default: isDefault ? 1 : 0,
+            delivery_instructions: deliveryInstructions,
+            created_at: nowIso,
+            updated_at: nowIso,
+          },
+        });
+      }
 
-    return this.getAddressById(id, organizationId)!;
+      return (await this.getAddressById(id, organizationId))!;
+    });
   }
 }

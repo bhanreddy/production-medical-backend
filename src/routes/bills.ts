@@ -1,9 +1,59 @@
 import { Router, Request, Response, NextFunction } from 'express';
+import { v4 as uuidv4 } from 'uuid';
+import { z } from 'zod';
 import { requireAuth } from '../middleware/auth';
-import { supabaseAdmin } from '../config/supabase';
-import { queryRaw } from '../lib/postgresDb';
+import { requireRole } from '../middleware/rbac';
+import { enforcePlan } from '../middleware/planEnforcement';
+import { AppError } from '../lib/appError';
+import { businessDate } from '../lib/businessDate';
+import { Money } from '../lib/money';
+import { resolveCloudStoreContext } from '../services/cloudStoreContext';
+import { InventoryPositionService } from '../services/inventoryPosition';
+import { SupervisorAuthService } from '../services/supervisorAuth';
+import { dbExecute, dbMutate, dbQuery, dbQueryOne, isPostgresActive, withDbTransaction } from '../lib/repo';
 
 export const billsRouter = Router();
+
+const syncedBillItemSchema = z.object({
+  medicine_id: z.string().min(1).optional(),
+  product_id: z.string().min(1).optional(),
+  batch_id: z.string().min(1).optional().nullable(),
+  quantity: z.number().int().positive().max(10000),
+  discount_pct: z.number().finite().min(0).max(100).optional(),
+  discount_amount: z.number().finite().min(0).optional(),
+  mrp: z.number().finite().min(0).optional(),
+  unit_price: z.number().finite().min(0).optional(),
+  gst_rate: z.number().finite().min(0).max(100).optional(),
+  total_amount: z.number().finite().min(0).optional(),
+  total: z.number().finite().min(0).optional(),
+}).refine((item) => Boolean(item.medicine_id || item.product_id), {
+  message: 'Each item requires medicine_id or product_id',
+});
+
+const syncedBillSchema = z.object({
+  id: z.string().min(1).optional(),
+  client_id: z.string().min(1).optional(),
+  invoice_number: z.string().trim().min(1).max(120),
+  store_id: z.string().min(1).optional().nullable(),
+  counter_id: z.string().min(1).optional().nullable(),
+  terminal_id: z.string().min(1).optional().nullable(),
+  customer_id: z.string().min(1).optional().nullable(),
+  supervisor_auth_id: z.string().min(1).optional().nullable(),
+  created_at: z.string().optional(),
+  price_includes_tax: z.boolean().optional(),
+  discount_amount: z.number().finite().min(0).optional(),
+  discount: z.number().finite().min(0).optional(),
+  payment_mode: z.enum(['cash', 'upi', 'card', 'credit', 'mixed']).optional(),
+  payment_status: z.enum(['paid', 'partial', 'credit', 'returned', 'unpaid']).optional(),
+  paid_amount: z.number().finite().min(0).optional(),
+  items: z.array(syncedBillItemSchema).min(1).max(500),
+}).refine((b) => Boolean((b.id || b.client_id || '').trim()), {
+  message: 'client_id or id is required for idempotency',
+});
+
+const migrateBillsSchema = z.object({
+  bills: z.array(z.unknown()).min(1).max(500),
+});
 
 // GET /api/bills/recent
 billsRouter.get('/recent', requireAuth, async (req: Request, res: Response, next: NextFunction) => {
@@ -13,11 +63,11 @@ billsRouter.get('/recent', requireAuth, async (req: Request, res: Response, next
       return res.status(400).json({ error: 'No clinic associated with this account.' });
     }
 
-    const sales = await queryRaw(
+    const sales = await dbQuery<any>(
       `SELECT s.id, s.invoice_number, s.net_amount, s.created_at, c.name as customer_name
        FROM sales s
        LEFT JOIN customers c ON s.customer_id = c.id
-       WHERE s.clinic_id = ? AND s.deleted_at IS NULL AND s.is_return = false
+       WHERE s.clinic_id = ? AND s._deleted = 0 AND (s.is_return = 0 OR s.is_return IS NULL)
        ORDER BY s.created_at DESC
        LIMIT 10`,
       [clinicId]
@@ -29,8 +79,8 @@ billsRouter.get('/recent', requireAuth, async (req: Request, res: Response, next
       net_amount: Number(s.net_amount),
       created_at: s.created_at,
       customers: {
-        name: s.customer_name || 'Walk-in'
-      }
+        name: s.customer_name || 'Walk-in',
+      },
     }));
 
     res.json({ data: formatted });
@@ -39,270 +89,482 @@ billsRouter.get('/recent', requireAuth, async (req: Request, res: Response, next
   }
 });
 
-
 /**
- * FIFO Batch Deduction function
- * Deducts stock from the oldest expiring batches first for a given medicine.
+ * Atomic FEFO/FIFO batch deduction within the caller's active database transaction.
  */
-async function applyFifoDeduction(clinicId: string, medicineId: string, quantityToDeduct: number) {
-  let remainingToDeduct = quantityToDeduct;
-
-  // Fetch batches for this medicine, ordered by expiry date (FIFO)
-  const { data: batches, error } = await supabaseAdmin
-    .from('medicine_batches')
-    .select('id, quantity_remaining')
-    .eq('clinic_id', clinicId)
-    .eq('medicine_id', medicineId)
-    .gt('quantity_remaining', 0)
-    .order('expiry_date', { ascending: true });
-
-  if (error || !batches) {
-    console.error(`Failed to fetch batches for FIFO deduction:`, error);
-    return;
+async function applyFifoDeductionAtomic(params: {
+  clinicId: string;
+  organizationId?: string | null;
+  storeId?: string | null;
+  medicineId: string;
+  preferredBatchId?: string | null;
+  quantityToDeduct: number;
+  saleId: string;
+  userId: string;
+}): Promise<string | null> {
+  const {
+    clinicId,
+    organizationId = null,
+    storeId = null,
+    medicineId,
+    preferredBatchId = null,
+    quantityToDeduct,
+    saleId,
+    userId,
+  } = params;
+  if (!Number.isFinite(quantityToDeduct) || quantityToDeduct <= 0) {
+    throw new AppError(400, 'Sale item quantity must be positive');
   }
+
+  const todayStr = businessDate(new Date(), 'Asia/Kolkata');
+
+  let preferredRow: any = null;
+  if (preferredBatchId) {
+    preferredRow = await dbQueryOne<any>(
+      `SELECT id, _local_id, medicine_id, quantity_remaining, mrp, expiry_date, is_disposed
+       FROM medicine_batches
+       WHERE clinic_id = ? AND (id = ? OR _local_id = ?) AND _deleted = 0
+       LIMIT 1${isPostgresActive() ? ' FOR UPDATE' : ''}`,
+      [clinicId, preferredBatchId, preferredBatchId]
+    );
+    if (!preferredRow || preferredRow.medicine_id !== medicineId) {
+      throw new AppError(404, 'Specified batch does not belong to this medicine/clinic');
+    }
+    if (Number(preferredRow.is_disposed || 0) === 1 || preferredRow.is_disposed === true) {
+      throw new AppError(409, 'Specified batch has been disposed');
+    }
+    if (preferredRow.expiry_date && String(preferredRow.expiry_date) < todayStr) {
+      throw new AppError(409, 'Specified batch is expired');
+    }
+    if (Number(preferredRow.quantity_remaining || 0) <= 0) {
+      throw new AppError(409, 'Specified batch has insufficient remaining stock');
+    }
+  }
+
+  const fefoBatches = await dbQuery<any>(
+    `SELECT id, _local_id, quantity_remaining, mrp
+     FROM medicine_batches
+     WHERE clinic_id = ? AND (medicine_id = ? OR _local_id = ?)
+       AND quantity_remaining > 0
+       AND (is_disposed = 0 OR is_disposed IS NULL)
+       AND (expiry_date IS NULL OR expiry_date >= ?)
+       AND _deleted = 0
+     ORDER BY expiry_date ASC
+     ${isPostgresActive() ? 'FOR UPDATE' : ''}`,
+    [clinicId, medicineId, medicineId, todayStr]
+  );
+
+  const batches = preferredRow
+    ? [
+        preferredRow,
+        ...fefoBatches.filter(
+          (b: any) => b.id !== preferredRow.id && (!b._local_id || b._local_id !== preferredRow._local_id)
+        ),
+      ]
+    : fefoBatches;
+
+  let remainingToDeduct = quantityToDeduct;
+  let primaryBatchId: string | null = null;
 
   for (const batch of batches) {
     if (remainingToDeduct <= 0) break;
+    const available = Number(batch.quantity_remaining || 0);
+    if (available <= 0) continue;
 
-    const deductAmount = Math.min(batch.quantity_remaining, remainingToDeduct);
-    const newQuantity = batch.quantity_remaining - deductAmount;
+    const deductAmount = Math.min(available, remainingToDeduct);
+    const newQuantity = available - deductAmount;
+    const batchId = batch.id || batch._local_id;
+    if (!primaryBatchId) primaryBatchId = batchId;
 
-    // Update batch in DB
-    await supabaseAdmin
-      .from('medicine_batches')
-      .update({ quantity_remaining: newQuantity, updated_at: new Date().toISOString() })
-      .eq('id', batch.id)
-      .eq('clinic_id', clinicId);
+    const nowIso = new Date().toISOString();
+    const upd = await dbExecute(
+      isPostgresActive()
+        ? `UPDATE medicine_batches SET quantity_remaining = quantity_remaining - ?, updated_at = ? WHERE id = ? AND clinic_id = ? AND quantity_remaining >= ?`
+        : `UPDATE medicine_batches SET quantity_remaining = quantity_remaining - ?, _updated_at = ? WHERE (id = ? OR _local_id = ?) AND clinic_id = ? AND quantity_remaining >= ?`,
+      isPostgresActive()
+        ? [deductAmount, nowIso, batchId, clinicId, deductAmount]
+        : [deductAmount, nowIso, batchId, batchId, clinicId, deductAmount]
+    );
+    if (upd.changes !== 1) {
+      throw new AppError(409, 'Concurrent stock conflict while syncing bill');
+    }
+
+    if (storeId && organizationId) {
+      const existingPosition = await dbQueryOne<{ id: string }>(
+        `SELECT id FROM inventory_positions
+         WHERE organization_id = ? AND location_type = 'STORE' AND store_id = ? AND batch_id = ? AND _deleted = 0
+         LIMIT 1`,
+        [organizationId, storeId, batchId]
+      );
+      if (existingPosition) {
+        await InventoryPositionService.adjustStock({
+          organizationId,
+          medicineId,
+          batchId,
+          locationType: 'STORE',
+          storeId,
+          quantityDelta: -deductAmount,
+        });
+      } else {
+        await InventoryPositionService.getOrCreatePosition({
+          organizationId,
+          medicineId,
+          batchId,
+          locationType: 'STORE',
+          storeId,
+          initialStock: newQuantity,
+        });
+      }
+    }
+
+    await dbMutate({
+      table: 'stock_ledger',
+      operation: 'INSERT',
+      data: {
+        id: uuidv4(),
+        organization_id: organizationId,
+        store_id: storeId,
+        clinic_id: clinicId,
+        medicine_id: medicineId,
+        batch_id: batchId,
+        movement_type: 'SALE',
+        quantity_delta: -deductAmount,
+        balance_after: newQuantity,
+        reference_id: saleId,
+        performed_by: userId,
+      },
+    });
 
     remainingToDeduct -= deductAmount;
   }
-  
+
   if (remainingToDeduct > 0) {
-    console.warn(`Insufficient stock for medicine ${medicineId}. Leftover to deduct: ${remainingToDeduct}`);
+    throw new AppError(409, `Insufficient non-expired stock for medicine ${medicineId}`);
   }
+
+  return primaryBatchId;
+}
+
+async function persistSyncedBillAtomic(params: {
+  clinicId: string;
+  userId: string;
+  payload: any;
+}): Promise<{ saleId: string; alreadyExists: boolean }> {
+  const { clinicId, userId, payload } = params;
+  const validPayload = syncedBillSchema.parse(payload);
+  const clientId = String(validPayload.id || validPayload.client_id || '').trim();
+
+  return await withDbTransaction(async () => {
+    const existingSale = await dbQueryOne<any>(
+      `SELECT id FROM sales WHERE (idempotency_key = ? OR _local_id = ?) AND clinic_id = ? AND _deleted = 0 LIMIT 1`,
+      [clientId, clientId, clinicId]
+    );
+    if (existingSale) {
+      return { saleId: existingSale.id, alreadyExists: true };
+    }
+
+    const { organizationId, storeId, counterId, terminalId } = await resolveCloudStoreContext(clinicId, {
+      store_id: validPayload.store_id || null,
+      counter_id: validPayload.counter_id || null,
+      terminal_id: validPayload.terminal_id || null,
+    });
+
+    let verifiedCustomerId: string | null = null;
+    let customerCreditLimitPaise = 0;
+    let customerOutstandingPaise = 0;
+    if (validPayload.customer_id) {
+      const cust = await dbQueryOne<any>(
+        `SELECT id, credit_limit, outstanding_balance FROM customers
+         WHERE (id = ? OR _local_id = ?) AND clinic_id = ? AND _deleted = 0
+         LIMIT 1${isPostgresActive() ? ' FOR UPDATE' : ''}`,
+        [validPayload.customer_id, validPayload.customer_id, clinicId]
+      );
+      if (!cust) throw new AppError(404, 'Customer does not belong to this clinic');
+      verifiedCustomerId = cust.id;
+      customerCreditLimitPaise = Money.toPaise(Number(cust.credit_limit || 0));
+      customerOutstandingPaise = Money.toPaise(Number(cust.outstanding_balance || 0));
+    }
+
+    const priceIncludesTax = validPayload.price_includes_tax !== false;
+    let subtotalPaise = 0;
+    let lineDiscountSumPaise = 0;
+    let lineGstSumPaise = 0;
+    let lineGrandSumPaise = 0;
+    let maxLineDiscPct = 0;
+
+    const preparedItems: Array<{
+      medId: string;
+      preferredBatchId: string | null;
+      quantity: number;
+      unitPricePaise: number;
+      discPct: number;
+      gstRate: number;
+      lineTotalPaise: number;
+    }> = [];
+
+    for (const item of validPayload.items) {
+      const medRef = item.medicine_id || item.product_id!;
+      const qty = Number(item.quantity);
+      const med = await dbQueryOne<any>(
+        `SELECT id, mrp, gst_rate FROM medicines WHERE (id = ? OR _local_id = ?) AND clinic_id = ? AND _deleted = 0 LIMIT 1`,
+        [medRef, medRef, clinicId]
+      );
+      if (!med) {
+        throw new AppError(404, `Medicine ${medRef} does not belong to this clinic`);
+      }
+
+      let batchMrp: number | null = null;
+      if (item.batch_id) {
+        const bRow = await dbQueryOne<{ mrp?: number }>(
+          `SELECT mrp FROM medicine_batches WHERE (id = ? OR _local_id = ?) AND clinic_id = ? AND _deleted = 0 LIMIT 1`,
+          [item.batch_id, item.batch_id, clinicId]
+        );
+        if (bRow && bRow.mrp != null) batchMrp = Number(bRow.mrp);
+      }
+
+      const authoritativePriceRs = Number(batchMrp ?? med.mrp ?? item.mrp ?? item.unit_price ?? 0);
+      const unitPriceRs =
+        validPayload.supervisor_auth_id && item.unit_price !== undefined
+          ? Number(item.unit_price)
+          : authoritativePriceRs;
+      const unitPricePaise = Money.toPaise(unitPriceRs);
+      const grossLinePaise = unitPricePaise * qty;
+
+      let lineDiscPaise = 0;
+      let discPct = 0;
+      if (item.discount_amount !== undefined) {
+        lineDiscPaise = Math.min(grossLinePaise, Money.toPaise(item.discount_amount));
+        discPct = grossLinePaise > 0 ? Number(((lineDiscPaise / grossLinePaise) * 100).toFixed(4)) : 0;
+      } else if (item.discount_pct !== undefined) {
+        discPct = Math.min(100, Math.max(0, Number(item.discount_pct)));
+        lineDiscPaise = Math.min(grossLinePaise, Math.round((grossLinePaise * discPct) / 100));
+      }
+
+      if (discPct > maxLineDiscPct) maxLineDiscPct = discPct;
+
+      const gstRate = Number(med.gst_rate ?? item.gst_rate ?? 0);
+      const taxInfo = Money.calculateLineItem({
+        quantity: qty,
+        unitPrice: unitPriceRs,
+        discountPct: discPct,
+        gstRate,
+        priceIncludesTax,
+      });
+
+      const lineTotalPaise = Money.toPaise(taxInfo.total);
+      subtotalPaise += grossLinePaise;
+      lineDiscountSumPaise += Money.toPaise(taxInfo.discountAmount);
+      lineGstSumPaise += Money.toPaise(taxInfo.gstAmount);
+      lineGrandSumPaise += lineTotalPaise;
+
+      preparedItems.push({
+        medId: med.id,
+        preferredBatchId: item.batch_id || null,
+        quantity: qty,
+        unitPricePaise,
+        discPct: Number(discPct.toFixed(2)),
+        gstRate,
+        lineTotalPaise,
+      });
+    }
+
+    const billDiscountPaise = Math.min(
+      lineGrandSumPaise,
+      Money.toPaise(validPayload.discount_amount ?? validPayload.discount ?? 0)
+    );
+    const effectiveRatio = lineGrandSumPaise > 0 ? (lineGrandSumPaise - billDiscountPaise) / lineGrandSumPaise : 1;
+    const finalGrandTotalPaise = Math.max(0, lineGrandSumPaise - billDiscountPaise);
+    const finalGstPaise = Math.max(0, Math.round(lineGstSumPaise * effectiveRatio));
+    const totalDiscountPaise = lineDiscountSumPaise + billDiscountPaise;
+    const overallDiscPct = subtotalPaise > 0 ? (totalDiscountPaise / subtotalPaise) * 100 : 0;
+
+    const saleId = uuidv4();
+    if (maxLineDiscPct > 15 || overallDiscPct > 15) {
+      if (!organizationId || !storeId) {
+        throw new AppError(
+          403,
+          'Supervisor authorization requires active organization store context for high discounts',
+          'SUPERVISOR_AUTH_REQUIRED'
+        );
+      }
+      await SupervisorAuthService.verifyAndConsume({
+        authId: validPayload.supervisor_auth_id || '',
+        organizationId,
+        storeId,
+        consumedSaleId: saleId,
+        allowedActionTypes: ['HIGH_DISCOUNT', 'PRICE_OVERRIDE'],
+      });
+    }
+
+    const paymentMode = validPayload.payment_mode ? String(validPayload.payment_mode).toLowerCase() : 'cash';
+    const paidPaise =
+      validPayload.paid_amount !== undefined
+        ? Math.min(finalGrandTotalPaise, Money.toPaise(validPayload.paid_amount))
+        : paymentMode === 'credit'
+          ? 0
+          : finalGrandTotalPaise;
+    const balanceDuePaise = Math.max(0, finalGrandTotalPaise - paidPaise);
+
+    if (balanceDuePaise > 0) {
+      if (!verifiedCustomerId) {
+        throw new AppError(400, 'Customer ID is required for credit or partial synced bills', 'CREDIT_CUSTOMER_REQUIRED');
+      }
+      if (customerCreditLimitPaise <= 0) {
+        throw new AppError(403, 'Customer is not authorized for credit billing', 'CREDIT_NOT_ALLOWED');
+      }
+      if (customerOutstandingPaise + balanceDuePaise > customerCreditLimitPaise) {
+        throw new AppError(409, 'Customer credit limit exceeded', 'CREDIT_LIMIT_EXCEEDED');
+      }
+    }
+
+    const paymentStatus =
+      validPayload.payment_status ||
+      (balanceDuePaise === 0 ? 'paid' : paidPaise === 0 ? 'credit' : 'partial');
+
+    const saleRecord = await dbMutate({
+      table: 'sales',
+      operation: 'INSERT',
+      data: {
+        id: saleId,
+        _local_id: clientId,
+        idempotency_key: clientId,
+        organization_id: organizationId,
+        store_id: storeId,
+        counter_id: counterId,
+        terminal_id: terminalId,
+        clinic_id: clinicId,
+        customer_id: verifiedCustomerId,
+        invoice_number: validPayload.invoice_number,
+        sale_date: validPayload.created_at || new Date().toISOString(),
+        subtotal: Money.toRupees(subtotalPaise),
+        discount: Money.toRupees(totalDiscountPaise),
+        gst_amount: Money.toRupees(finalGstPaise),
+        net_amount: Money.toRupees(finalGrandTotalPaise),
+        grand_total: Money.toRupees(finalGrandTotalPaise),
+        payment_mode: paymentMode,
+        payment_status: paymentStatus,
+        paid_amount: Money.toRupees(paidPaise),
+        balance_due: Money.toRupees(balanceDuePaise),
+        served_by: userId,
+      },
+    });
+
+    const persistedSaleId = saleRecord.id || saleId;
+
+    if (balanceDuePaise > 0 && verifiedCustomerId) {
+      await dbExecute(
+        `UPDATE customers
+         SET outstanding_balance = COALESCE(outstanding_balance, 0) + ?
+         WHERE id = ? AND clinic_id = ?`,
+        [Money.toRupees(balanceDuePaise), verifiedCustomerId, clinicId]
+      );
+    }
+
+    for (const item of preparedItems) {
+      const deductedBatchId = await applyFifoDeductionAtomic({
+        clinicId,
+        organizationId,
+        storeId,
+        medicineId: item.medId,
+        preferredBatchId: item.preferredBatchId,
+        quantityToDeduct: item.quantity,
+        saleId: persistedSaleId,
+        userId,
+      });
+
+      const unitPriceRs = Money.toRupees(item.unitPricePaise);
+      await dbMutate({
+        table: 'sale_items',
+        operation: 'INSERT',
+        data: {
+          id: uuidv4(),
+          organization_id: organizationId,
+          store_id: storeId,
+          clinic_id: clinicId,
+          sale_id: persistedSaleId,
+          medicine_id: item.medId,
+          batch_id: deductedBatchId,
+          quantity: item.quantity,
+          mrp: unitPriceRs,
+          unit_price: unitPriceRs,
+          discount_pct: item.discPct,
+          gst_rate: item.gstRate,
+          total: Money.toRupees(item.lineTotalPaise),
+        },
+      });
+    }
+
+    return { saleId: persistedSaleId, alreadyExists: false };
+  });
 }
 
 // POST /api/bills/sync
-billsRouter.post('/sync', requireAuth, async (req: Request, res: Response, next: NextFunction) => {
-  try {
-    const payload = req.body;
-    const clinicId = req.user?.clinic_id;
+billsRouter.post(
+  '/sync',
+  requireAuth,
+  requireRole('PHARMACIST', 'CASHIER', 'OWNER', 'STORE_MANAGER', 'ADMIN', 'SUPER_ADMIN'),
+  enforcePlan,
+  async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const clinicId = req.user?.clinic_id;
+      if (!clinicId) {
+        return res.status(400).json({ success: false, error: 'No clinic associated with this account.' });
+      }
 
-    if (!clinicId) {
-      return res.status(400).json({ success: false, error: 'No clinic associated with this account.' });
-    }
-
-    // Enforce server-side clinic_id
-    payload.clinic_id = clinicId;
-    
-    // Ensure we have a client_id for idempotency
-    const clientId = payload.id || payload.client_id;
-    if (!clientId) {
-      return res.status(400).json({ success: false, error: 'client_id or id is required for idempotency' });
-    }
-    payload.client_id = clientId;
-    delete payload.id; // Let server generate its own ID or we map client_id to id
-
-    // Extract items
-    const items = payload.items;
-    delete payload.items;
-
-    // Upsert into sales table: ON CONFLICT (client_id) DO NOTHING
-    const { data: existingSale, error: fetchError } = await supabaseAdmin
-      .from('sales')
-      .select('id')
-      .eq('client_id', clientId)
-      .single();
-
-    if (fetchError && fetchError.code !== 'PGRST116') {
-      return res.status(500).json({ success: false, error: fetchError.message });
-    }
-
-    if (existingSale) {
-      // Idempotency: Duplicate submission, return success but don't re-deduct
-      return res.json({ success: true, bill_id: existingSale.id });
-    }
-
-    // Map incoming payload to Postgres sales schema
-    const mappedSale = {
-      client_id: clientId,
-      clinic_id: clinicId,
-      customer_id: payload.customer_id,
-      invoice_number: payload.invoice_number,
-      sale_date: payload.created_at || new Date().toISOString(),
-      subtotal: payload.total_amount || payload.subtotal || 0,
-      discount: payload.discount_amount || payload.discount || 0,
-      gst_amount: payload.tax_amount || payload.gst_amount || 0,
-      net_amount: payload.final_amount || payload.net_amount || 0,
-      payment_mode: payload.payment_mode ? String(payload.payment_mode).toLowerCase() : 'cash',
-      payment_status: payload.payment_status ? String(payload.payment_status).toLowerCase() : 'paid',
-      paid_amount: payload.final_amount || payload.paid_amount || 0,
-      balance_due: 0,
-      served_by: payload.user_id || payload.served_by,
-    };
-
-    // Insert new sale
-    const { data: newSale, error: insertError } = await supabaseAdmin
-      .from('sales')
-      .insert(mappedSale)
-      .select('id')
-      .single();
-
-    if (insertError) {
-      return res.status(500).json({ success: false, error: insertError.message });
-    }
-
-    // Insert sale_items and deduct stock
-    if (items && Array.isArray(items) && items.length > 0) {
-      const itemsToInsert = items.map((item: any) => {
-        let discount_pct = item.discount_pct || 0;
-        if (!discount_pct && item.discount_amount && item.unit_price && item.quantity) {
-           discount_pct = (item.discount_amount / (item.unit_price * item.quantity)) * 100;
-        }
-
-        return {
-          sale_id: newSale.id, // Link to the newly generated sale ID
-          clinic_id: clinicId,
-          medicine_id: item.medicine_id || item.product_id,
-          batch_id: item.batch_id,
-          quantity: item.quantity,
-          mrp: item.mrp || item.unit_price || 0,
-          discount_pct: discount_pct,
-          gst_rate: item.gst_rate || 0,
-          total: item.total_amount || item.total || 0,
-        };
+      const result = await persistSyncedBillAtomic({
+        clinicId,
+        userId: req.user!.id,
+        payload: req.body,
       });
 
-      const { error: itemsError } = await supabaseAdmin
-        .from('sale_items')
-        .insert(itemsToInsert);
-
-      if (itemsError) {
-        console.error('Failed to insert sale_items:', itemsError);
-      }
-
-      for (const item of items) {
-        const medicineId = item.medicine_id || item.product_id;
-        if (medicineId && item.quantity) {
-          await applyFifoDeduction(clinicId, medicineId, item.quantity);
-        }
-      }
+      res.json({ success: true, bill_id: result.saleId });
+    } catch (err) {
+      next(err);
     }
-
-    res.json({ success: true, bill_id: newSale.id });
-  } catch (err) {
-    console.error('[Bills Sync]', err);
-    res.status(500).json({ success: false, error: 'Internal server error' });
   }
-});
+);
 
 // POST /api/bills/migrate
-billsRouter.post('/migrate', requireAuth, async (req: Request, res: Response, next: NextFunction) => {
-  try {
-    const { bills } = req.body;
-    const clinicId = req.user?.clinic_id;
-
-    if (!clinicId) {
-      return res.status(400).json({ success: false, error: 'No clinic associated with this account.' });
-    }
-
-    if (!bills || !Array.isArray(bills)) {
-      return res.status(400).json({ success: false, error: 'bills array is required' });
-    }
-
-    const results = [];
-
-    for (const bill of bills) {
-      const clientId = bill.id || bill.client_id;
-      if (!clientId) continue;
-
-      // Check if already exists
-      const { data: existingSale } = await supabaseAdmin
-        .from('sales')
-        .select('id')
-        .eq('client_id', clientId)
-        .limit(1)
-        .maybeSingle();
-
-      if (existingSale) {
-        results.push({ id: clientId, status: 'already_migrated', server_id: existingSale.id });
-        continue;
+billsRouter.post(
+  '/migrate',
+  requireAuth,
+  requireRole('OWNER', 'ADMIN', 'SUPER_ADMIN'),
+  enforcePlan,
+  async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const clinicId = req.user?.clinic_id;
+      if (!clinicId) {
+        return res.status(400).json({ success: false, error: 'No clinic associated with this account.' });
       }
 
-      const items = bill.items || [];
-      const mappedSale = {
-        client_id: clientId,
-        clinic_id: clinicId,
-        customer_id: bill.customer_id,
-        invoice_number: bill.invoice_number,
-        sale_date: bill.created_at || new Date().toISOString(),
-        subtotal: bill.total_amount || bill.subtotal || 0,
-        discount: bill.discount_amount || bill.discount || 0,
-        gst_amount: bill.tax_amount || bill.gst_amount || 0,
-        net_amount: bill.final_amount || bill.net_amount || 0,
-        payment_mode: bill.payment_mode ? String(bill.payment_mode).toLowerCase() : 'cash',
-        payment_status: bill.payment_status ? String(bill.payment_status).toLowerCase() : 'paid',
-        paid_amount: bill.final_amount || bill.paid_amount || 0,
-        balance_due: 0,
-        served_by: bill.user_id || bill.served_by || req.user?.id,
-      };
+      const { bills } = migrateBillsSchema.parse(req.body);
 
-      const { data: newSale, error: insertError } = await supabaseAdmin
-        .from('sales')
-        .insert(mappedSale)
-        .select('id')
-        .single();
-
-      if (insertError) {
-        console.error(`Migration insert sale failed for ${clientId}:`, insertError.message);
-        results.push({ id: clientId, status: 'failed', error: insertError.message });
-        continue;
-      }
-
-      if (items.length > 0) {
-        const itemsToInsert = items.map((item: any) => {
-          let discount_pct = item.discount_pct || 0;
-          if (!discount_pct && item.discount_amount && item.unit_price && item.quantity) {
-             discount_pct = (item.discount_amount / (item.unit_price * item.quantity)) * 100;
-          }
-
-          return {
-            sale_id: newSale.id,
-            clinic_id: clinicId,
-            medicine_id: item.medicine_id || item.product_id,
-            batch_id: item.batch_id,
-            quantity: item.quantity,
-            mrp: item.mrp || item.unit_price || 0,
-            discount_pct: discount_pct,
-            gst_rate: item.gst_rate || 0,
-            total: item.total_amount || item.total || 0,
-          };
-        });
-
-        const { error: itemsError } = await supabaseAdmin
-          .from('sale_items')
-          .insert(itemsToInsert);
-
-        if (itemsError) {
-          console.error(`Migration insert items failed for sale ${newSale.id}:`, itemsError.message);
-        }
-
-        for (const item of items) {
-          const medicineId = item.medicine_id || item.product_id;
-          if (medicineId && item.quantity) {
-            await applyFifoDeduction(clinicId, medicineId, item.quantity);
-          }
+      const results = [];
+      for (const bill of bills) {
+        const b = bill as any;
+        const clientId = b?.id || b?.client_id;
+        if (!clientId) continue;
+        try {
+          const r = await persistSyncedBillAtomic({
+            clinicId,
+            userId: req.user!.id,
+            payload: b,
+          });
+          results.push({
+            id: clientId,
+            status: r.alreadyExists ? 'already_migrated' : 'migrated',
+            server_id: r.saleId,
+          });
+        } catch (err: any) {
+          results.push({ id: clientId, status: 'failed', error: err.message });
         }
       }
 
-      results.push({ id: clientId, status: 'migrated', server_id: newSale.id });
+      res.json({ success: true, results });
+    } catch (err) {
+      next(err);
     }
-
-    res.json({ success: true, results });
-  } catch (err) {
-    console.error('[Bills Migration]', err);
-    res.status(500).json({ success: false, error: 'Internal server error' });
   }
-});
+);
 
 export default billsRouter;

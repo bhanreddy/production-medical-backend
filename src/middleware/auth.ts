@@ -1,9 +1,71 @@
 import { Request, Response, NextFunction } from 'express';
+import { randomUUID } from 'node:crypto';
 import jwt from 'jsonwebtoken';
-import { AuthUser } from '../types';
+import { AuthUser, Role } from '../types';
 import { localDb } from '../local-db';
 import { ensureCloudPosDirectory } from '../services/cloudPosDirectory';
 import { getSupabaseUser, getUserProfile } from '../lib/supabaseIdentity';
+import { AppError } from '../lib/appError';
+import { userApiRateLimit } from './security';
+import { dbExecute, dbQueryOne, isPostgresActive, isUuid } from '../lib/repo';
+import { logger } from '../lib/logger';
+
+export { requireRole } from './rbac';
+
+const VALID_ROLES = new Set<Role>([
+  'SUPER_ADMIN',
+  'OWNER',
+  'ADMIN',
+  'HQ_PROCUREMENT',
+  'REGIONAL_MANAGER',
+  'STORE_MANAGER',
+  'PHARMACIST',
+  'CASHIER',
+  'DOCTOR',
+  'STAFF',
+  'VIEWER',
+]);
+
+async function applyImpersonation(
+  req: Request,
+  userId: string,
+  role: string,
+  baseClinicId: string | null,
+): Promise<{ clinicId: string | null; isImpersonating: boolean }> {
+  const impersonateHeader = req.headers['x-impersonate-clinic'];
+  if (!impersonateHeader || role !== 'SUPER_ADMIN') {
+    return { clinicId: baseClinicId, isImpersonating: false };
+  }
+  if (typeof impersonateHeader !== 'string' || !isUuid(impersonateHeader.trim())) {
+    throw new AppError(400, 'Invalid x-impersonate-clinic UUID', 'INVALID_IMPERSONATE_CLINIC');
+  }
+
+  const targetClinicId = impersonateHeader.trim();
+  if (isPostgresActive()) {
+    const clinicRow = await dbQueryOne<{ id: string }>(
+      'SELECT id FROM clinics WHERE (id = ? OR _local_id = ?) AND deleted_at IS NULL LIMIT 1',
+      [targetClinicId, targetClinicId],
+    );
+    if (!clinicRow) {
+      throw new AppError(404, 'Impersonated clinic not found', 'CLINIC_NOT_FOUND');
+    }
+    // Best-effort immutable audit trail for super admin tenant impersonation
+    dbExecute(
+      `INSERT INTO audit_logs (id, clinic_id, user_id, action, table_name, record_id, new_data, ip_address)
+       VALUES (?, ?, ?, 'SUPER_ADMIN_IMPERSONATE', 'clinics', ?, ?::jsonb, ?)`,
+      [
+        randomUUID(),
+        clinicRow.id,
+        isUuid(userId) ? userId : null,
+        clinicRow.id,
+        JSON.stringify({ method: req.method, path: req.originalUrl }),
+        req.ip || null,
+      ],
+    ).catch(() => {});
+  }
+
+  return { clinicId: targetClinicId, isImpersonating: true };
+}
 
 export const requireAuth = async (req: Request, res: Response, next: NextFunction) => {
   // Parent router authentication is reusable within this request only.
@@ -49,18 +111,22 @@ export const requireAuth = async (req: Request, res: Response, next: NextFunctio
         }
 
         if (resolvedUser) {
-          if (resolvedUser.is_active === false || resolvedUser.is_active === 0 || resolvedUser._deleted || resolvedUser.deleted_at) return res.status(403).json({ error: 'Your account is inactive. Contact your administrator.' });
-          let finalClinicId = resolvedUser.clinic_id;
-          let isImpersonating = false;
-
-          // Impersonation logic for super admins
-          if (resolvedUser.role === 'SUPER_ADMIN') {
-            const impersonateHeader = req.headers['x-impersonate-clinic'];
-            if (impersonateHeader && typeof impersonateHeader === 'string') {
-              finalClinicId = impersonateHeader;
-              isImpersonating = true;
-            }
+          if (resolvedUser.is_active === false || resolvedUser.is_active === 0 || resolvedUser._deleted || resolvedUser.deleted_at) {
+            return res.status(403).json({ error: 'Your account is inactive. Contact your administrator.' });
           }
+          if (!resolvedUser.role || !VALID_ROLES.has(resolvedUser.role as Role)) {
+            return res.status(403).json({ error: 'Your account role is not configured. Contact your administrator.' });
+          }
+          if (!resolvedUser.clinic_id && resolvedUser.role !== 'SUPER_ADMIN') {
+            return res.status(403).json({ error: { message: 'Your account setup is incomplete. Contact your administrator.', code: 'PROFILE_NOT_CONFIGURED' } });
+          }
+
+          const { clinicId: finalClinicId, isImpersonating } = await applyImpersonation(
+            req,
+            payload.sub,
+            resolvedUser.role,
+            resolvedUser.clinic_id ?? null,
+          );
 
           req.user = {
             id: payload.sub,
@@ -69,14 +135,20 @@ export const requireAuth = async (req: Request, res: Response, next: NextFunctio
             email: resolvedUser.email || '',
             isImpersonating,
           };
-          if (process.env.DATABASE_URL) {
+          if ((process.env.DATABASE_URL || isImpersonating) && finalClinicId) {
             const organizationId = await ensureCloudPosDirectory(req.user, resolvedUser.full_name);
-            if (organizationId) { req.user.organization_id = organizationId; req.user.organizationId = organizationId; }
+            if (organizationId) {
+              req.user.organization_id = organizationId;
+              req.user.organizationId = organizationId;
+            }
           }
-          return next();
+          return userApiRateLimit(req, res, next);
         }
         // User deleted from DB — fall through to Supabase path or reject
       } catch (jwtErr) {
+        if (jwtErr instanceof AppError) {
+          return res.status(jwtErr.status).json({ error: jwtErr.message, code: jwtErr.code });
+        }
         if (!(jwtErr instanceof jwt.JsonWebTokenError || jwtErr instanceof jwt.NotBeforeError)) return next(jwtErr);
         // Token is not a custom JWT — fall through to Supabase verification
       }
@@ -86,7 +158,7 @@ export const requireAuth = async (req: Request, res: Response, next: NextFunctio
     const { user: supabaseUser, error: authError } = await getSupabaseUser(token);
 
     if (authError || !supabaseUser) {
-      console.error('[auth middleware] Token verification failed:', authError?.message);
+      logger.error('[auth middleware] Token verification failed', { message: authError?.message });
       if (authError && (authError.status === 0 || (authError.status || 0) >= 500 || authError.name === 'AuthRetryableFetchError')) {
         return res.status(503).json({ error: 'Sign-in verification is temporarily unavailable. Please retry.' });
       }
@@ -107,18 +179,19 @@ export const requireAuth = async (req: Request, res: Response, next: NextFunctio
     }
 
     if (userRow.is_active === false || userRow.deleted_at) return res.status(403).json({ error: 'Your account is inactive. Contact your administrator.' });
-
-    let finalClinicId = userRow.clinic_id;
-    let isImpersonating = false;
-
-    // Impersonation logic
-    if (userRow.role === 'SUPER_ADMIN') {
-      const impersonateHeader = req.headers['x-impersonate-clinic'];
-      if (impersonateHeader && typeof impersonateHeader === 'string') {
-        finalClinicId = impersonateHeader;
-        isImpersonating = true;
-      }
+    if (!userRow.role || !VALID_ROLES.has(userRow.role as Role)) {
+      return res.status(403).json({ error: 'Your account role is not configured. Contact your administrator.' });
     }
+    if (!userRow.clinic_id && userRow.role !== 'SUPER_ADMIN') {
+      return res.status(403).json({ error: { message: 'Your account setup is incomplete. Contact your administrator.', code: 'PROFILE_NOT_CONFIGURED' } });
+    }
+
+    const { clinicId: finalClinicId, isImpersonating } = await applyImpersonation(
+      req,
+      userId,
+      userRow.role,
+      userRow.clinic_id ?? null,
+    );
 
     req.user = {
       id: userId,
@@ -128,28 +201,13 @@ export const requireAuth = async (req: Request, res: Response, next: NextFunctio
       isImpersonating
     };
 
-    const organizationId = await ensureCloudPosDirectory(req.user, userRow.full_name || supabaseUser.user_metadata?.full_name);
+    const organizationId = await ensureCloudPosDirectory(req.user, userRow.full_name || supabaseUser.user_metadata?.full_name || undefined);
     if (organizationId) { req.user.organization_id = organizationId; req.user.organizationId = organizationId; }
-    next();
+    return userApiRateLimit(req, res, next);
   } catch (error) {
+    if (error instanceof AppError) {
+      return res.status(error.status).json({ error: error.message, code: error.code });
+    }
     next(error);
   }
-};
-
-
-export const requireRole = (roles: AuthUser['role'][]) => {
-  return (req: Request, res: Response, next: NextFunction) => {
-    if (!req.user) {
-      return res.status(401).json({ error: 'Unauthorized' });
-    }
-    
-    if (req.user.role === 'SUPER_ADMIN') {
-      return next(); 
-    }
-
-    if (!roles.includes(req.user.role)) {
-      return res.status(403).json({ error: 'Forbidden: Insufficient permissions' });
-    }
-    next();
-  };
 };

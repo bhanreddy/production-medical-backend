@@ -1,5 +1,6 @@
-import { queryAll, queryRaw } from './postgresDb';
+import { queryRaw } from './postgresDb';
 import { computeCogs } from './cogsQuery';
+import { Money } from './money';
 
 export interface AccountingSummaryResult {
   gross_revenue: number;
@@ -15,8 +16,6 @@ export interface AccountingSummaryResult {
   net_cash_position: number;
   period: { from: string | null; to: string | null };
 }
-
-import { Money } from './money';
 
 export async function buildAccountingSummary(
   clinicId: string,
@@ -41,44 +40,45 @@ export async function buildAccountingSummary(
     expValues.push(to);
   }
 
-  const sales = await queryRaw<{ net_amount: number; is_return: number | boolean }>(
-    `SELECT net_amount, is_return FROM sales WHERE ${salesConditions.join(' AND ')}`,
-    salesValues,
-  );
+  const [salesRows, cogsRaw, expRows, custRows, supRows] = await Promise.all([
+    queryRaw<{ gross_revenue: number | string | null; total_returns: number | string | null }>(
+      `SELECT
+         COALESCE(SUM(CASE WHEN NOT COALESCE(is_return, false) THEN net_amount ELSE 0 END), 0) AS gross_revenue,
+         COALESCE(SUM(CASE WHEN COALESCE(is_return, false) THEN ABS(net_amount) ELSE 0 END), 0) AS total_returns
+       FROM sales WHERE ${salesConditions.join(' AND ')}`,
+      salesValues,
+    ),
+    computeCogs(from, to, clinicId),
+    queryRaw<{ total: number | string | null }>(
+      `SELECT COALESCE(SUM(amount), 0) as total FROM expenses WHERE ${expConditions.join(' AND ')}`,
+      expValues,
+    ),
+    queryRaw<{ total: number | string | null }>(
+      `SELECT COALESCE(SUM(COALESCE(outstanding_balance, 0)), 0) as total
+       FROM customers WHERE deleted_at IS NULL AND clinic_id = ?`,
+      [clinicId],
+    ),
+    queryRaw<{ total: number | string | null }>(
+      `SELECT COALESCE(SUM(COALESCE(outstanding_balance, 0)), 0) as total
+       FROM suppliers WHERE deleted_at IS NULL AND clinic_id = ?`,
+      [clinicId],
+    ),
+  ]);
 
-  let gross_revenue = 0;
-  let total_returns = 0;
-  for (const s of sales) {
-    if (s.is_return) total_returns = Money.add(total_returns, Math.abs(Number(s.net_amount || 0)));
-    else gross_revenue = Money.add(gross_revenue, Number(s.net_amount || 0));
-  }
-
+  const gross_revenue = Money.round2(Number(salesRows[0]?.gross_revenue ?? 0));
+  const total_returns = Money.round2(Number(salesRows[0]?.total_returns ?? 0));
   const net_revenue = Money.subtract(gross_revenue, total_returns);
-  const cogs = Money.round2(await computeCogs(from, to, clinicId));
+  const cogs = Money.round2(cogsRaw);
   const gross_profit = Money.subtract(net_revenue, cogs);
   const gross_margin_pct = net_revenue > 0 ? Money.round2((gross_profit / net_revenue) * 100) : 0;
 
-  const expRows = await queryRaw<{ total: number | string | null }>(
-    `SELECT COALESCE(SUM(amount), 0) as total FROM expenses WHERE ${expConditions.join(' AND ')}`,
-    expValues,
-  );
   const total_expenses = Money.round2(Number(expRows[0]?.total ?? 0));
   const net_profit = Money.subtract(gross_profit, total_expenses);
 
-  const customers = await queryAll('customers', 'clinic_id = ?', [clinicId]);
-  const outstanding_receivable = customers.reduce(
-    (acc: number, c: Record<string, unknown>) =>
-      Money.add(acc, Number(c.outstanding_balance ?? c.credit_balance ?? 0)),
-    0,
-  );
-
-  const suppliers = await queryAll('suppliers', 'clinic_id = ?', [clinicId]);
-  const outstanding_payable = suppliers.reduce(
-    (acc: number, s: Record<string, unknown>) => Money.add(acc, Number(s.outstanding_balance ?? 0)),
-    0,
-  );
-
-  const net_cash_position = Money.subtract(Money.add(net_profit, outstanding_receivable), outstanding_payable);
+  const outstanding_receivable = Money.round2(Number(custRows[0]?.total ?? 0));
+  const outstanding_payable = Money.round2(Number(supRows[0]?.total ?? 0));
+  // Deduct uncollected credit receivables and supplier payables so credit sales aren't double-counted as cash
+  const net_cash_position = Money.subtract(Money.subtract(net_profit, outstanding_receivable), outstanding_payable);
 
   return {
     gross_revenue,

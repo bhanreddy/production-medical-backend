@@ -1,4 +1,5 @@
 import { SupabaseClient } from '@supabase/supabase-js';
+import { logger } from '../lib/logger';
 
 export async function scheduleRefillReminders(
   saleId: string,
@@ -85,6 +86,6 @@ export async function scheduleRefillReminders(
       }
     }
   } catch (err) {
-    console.error('scheduleRefillReminders error:', err);
+    logger.error('scheduleRefillReminders error', { message: err instanceof Error ? err.message : String(err) });
   }
 }

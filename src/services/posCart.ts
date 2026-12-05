@@ -1,10 +1,10 @@
-import { localDb } from '../local-db';
 import { Money } from '../lib/money';
+import { AppError } from '../lib/appError';
+import { dbQueryOne } from '../lib/repo';
 import { FEFOEngine, BatchAllocation } from './fefoEngine';
 import { ResolvedPriceSnapshot } from './pricingService';
 import { CommercialEngine } from './commercial/commercialEngine';
-import { CommercialQuoteResult, CouponValidationResult, CustomerMembership } from '../domain/commercialTypes';
-import { AppError } from '../lib/appError';
+import { CouponValidationResult, CustomerMembership } from '../domain/commercialTypes';
 
 export interface CartInputItem {
   medicine_id: string;
@@ -104,9 +104,9 @@ export interface CartQuoteResultExtended extends CartQuoteResult {
 
 export class POSCartService {
   /**
-   * Generates a fully validated server-side quote for a POS cart powered by the CommercialEngine.
+   * Generates a validated server-side quote for a POS cart powered by CommercialEngine & FEFOEngine.
    */
-  static generateQuote(params: {
+  static async generateQuote(params: {
     items: CartInputItem[];
     organizationId: string;
     storeId: string;
@@ -119,7 +119,7 @@ export class POSCartService {
     paidAmount?: number;
     isInterstate?: boolean;
     isOffline?: boolean;
-  }): CartQuoteResultExtended {
+  }): Promise<CartQuoteResultExtended> {
     const {
       items,
       organizationId,
@@ -188,14 +188,14 @@ export class POSCartService {
       };
     }
 
-    // 1. Invoke CommercialEngine for Authoritative Commercial Breakdown
-    const commercialQuote = CommercialEngine.quoteCommercialCart({
+    // 1. Authoritative Commercial Breakdown
+    const commercialQuote = await CommercialEngine.quoteCommercialCart({
       organizationId,
       storeId,
       counterId,
       terminalId,
       customerId,
-      items: items.map(it => ({
+      items: items.map((it) => ({
         medicine_id: it.medicine_id,
         batch_id: it.batch_id || null,
         quantity: it.quantity,
@@ -218,24 +218,26 @@ export class POSCartService {
     let requiresApproval = commercialQuote.requiresSupervisorApproval;
     const approvalReasons: string[] = [...commercialQuote.approvalReasons];
 
-    // 2. Plan FEFO allocations and construct line views
+    // 2. Plan FEFO allocations and enforce tenant ownership per medicine
     for (let i = 0; i < items.length; i++) {
       const item = items[i];
       const commLine = commercialQuote.lines[i];
 
-      const medRow: any = localDb
-        .prepare('SELECT * FROM medicines WHERE (id = ? OR _local_id = ?) AND _deleted = 0')
-        .get(item.medicine_id, item.medicine_id);
+      const medRow = await dbQueryOne<any>(
+        `SELECT * FROM medicines
+         WHERE (id = ? OR _local_id = ?) AND _deleted = 0
+           AND (organization_id = ? OR clinic_id IN (SELECT clinic_id FROM stores WHERE organization_id = ? AND _deleted = 0))
+         LIMIT 1`,
+        [item.medicine_id, item.medicine_id, organizationId, organizationId],
+      );
 
       if (!medRow) {
         throw new AppError(404, `Medicine not found or inactive: ${item.medicine_id}`, 'MEDICINE_NOT_FOUND');
       }
 
-      // Total quantity needed including free promotional items
-      const totalUnitsToAllocate = commLine.baseQuantity + (commLine.freeQuantity * commLine.conversionFactor);
+      const totalUnitsToAllocate = commLine.baseQuantity;
 
-      // Plan FEFO Multi-Batch Allocations
-      const fefo = FEFOEngine.planAllocations({
+      const fefo = await FEFOEngine.planAllocations({
         medicineId: medRow.id || medRow._local_id,
         storeId,
         organizationId,
@@ -264,6 +266,10 @@ export class POSCartService {
           message: 'Allocated batch is near expiry date.',
           severity: 'WARNING',
         });
+        if (fefo.allocations.some((a) => a.safety.approvalRequired)) {
+          requiresApproval = true;
+          approvalReasons.push('Critical near-expiry batch (<=30 days) allocation requires supervisor authorization');
+        }
       }
 
       const legacyPricingSnapshot: ResolvedPriceSnapshot = {
@@ -273,7 +279,10 @@ export class POSCartService {
         unitSellingPricePaise: commLine.basePricePaise,
         minAllowedPrice: Money.toRupees(commLine.margin.costPaise),
         minAllowedPricePaise: commLine.margin.costPaise,
-        discountPct: commLine.requestedQuantity > 0 ? Money.round2((commLine.totalDiscountPaise / (commLine.basePricePaise * commLine.requestedQuantity)) * 100) : 0,
+        discountPct:
+          commLine.requestedQuantity > 0 && commLine.basePricePaise > 0
+            ? Money.round2((commLine.totalDiscountPaise / (commLine.basePricePaise * commLine.requestedQuantity)) * 100)
+            : 0,
         discountAmountPaise: commLine.totalDiscountPaise,
         effectiveUnitPrice: commLine.effectiveUnitPrice,
         effectiveUnitPricePaise: commLine.effectiveUnitPricePaise,

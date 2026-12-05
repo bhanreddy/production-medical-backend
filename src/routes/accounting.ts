@@ -1,14 +1,17 @@
 import { Router } from 'express';
 import { requireAuth } from '../middleware/auth';
+import { requireRole } from '../middleware/rbac';
 import { queryRaw } from '../lib/postgresDb';
 import { buildAccountingSummary } from '../lib/accountingSummary';
 
 export const accountingRouter = Router();
+const accountingReadRole = requireRole('OWNER', 'STORE_MANAGER', 'REGIONAL_MANAGER', 'PHARMACIST', 'ADMIN', 'SUPER_ADMIN');
 
 // GET /api/accounting/summary
-accountingRouter.get('/summary', requireAuth, async (req, res, next) => {
+accountingRouter.get('/summary', requireAuth, accountingReadRole, async (req, res, next) => {
   try {
-    const clinicId = req.user!.clinic_id!;
+    const clinicId = req.user?.clinic_id;
+    if (!clinicId) return res.status(400).json({ error: 'Clinic assignment is required' });
     const { from, to } = req.query;
     const summary = await buildAccountingSummary(
       clinicId,
@@ -22,9 +25,10 @@ accountingRouter.get('/summary', requireAuth, async (req, res, next) => {
 });
 
 // GET /api/accounting/transactions
-accountingRouter.get('/transactions', requireAuth, async (req, res, next) => {
+accountingRouter.get('/transactions', requireAuth, accountingReadRole, async (req, res, next) => {
   try {
-    const clinicId = req.user!.clinic_id!;
+    const clinicId = req.user?.clinic_id;
+    if (!clinicId) return res.status(400).json({ error: 'Clinic assignment is required' });
 
     const [sales, expenses, purchases] = await Promise.all([
       queryRaw<Record<string, unknown>>(

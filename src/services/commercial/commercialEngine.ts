@@ -1,10 +1,10 @@
-import { localDb } from '../../local-db';
 import { Money } from '../../lib/money';
+import { AppError } from '../../lib/appError';
+import { dbQueryOne } from '../../lib/repo';
 import {
   CommercialQuoteContext,
   CommercialQuoteResult,
   CommercialLineCalculation,
-  MarginGuardResult,
 } from '../../domain/commercialTypes';
 import { PriceBookService } from './priceBookService';
 import { MarginGuard } from './marginGuard';
@@ -12,24 +12,20 @@ import { CustomerGroupService } from './customerGroupService';
 import { CouponEngine } from './couponEngine';
 import { LoyaltyEngine } from './loyaltyEngine';
 import { PromotionEngine } from './promotionEngine';
-import { AppError } from '../../lib/appError';
 
 export class CommercialEngine {
   /**
    * Generates authoritative server-side commercial quote for cart lines in a store/channel context.
    */
-  static quoteCommercialCart(context: CommercialQuoteContext): CommercialQuoteResult {
+  static async quoteCommercialCart(context: CommercialQuoteContext): Promise<CommercialQuoteResult> {
     const {
       organizationId,
       storeId,
-      counterId,
-      terminalId,
       customerId,
       items,
       couponCode,
       redeemLoyaltyCredits = 0,
       billDiscountPaise = 0,
-      paidAmount = 0,
       isInterstate = false,
       isOffline = false,
     } = context;
@@ -39,24 +35,29 @@ export class CommercialEngine {
     }
 
     const asOfDate = new Date();
+    const medOrgScope = `(organization_id = ? OR (organization_id IS NULL AND clinic_id IN (SELECT clinic_id FROM stores WHERE organization_id = ? AND _deleted = 0)))`;
 
     // 1. Resolve Store, Region, and Customer Context
     let regionId: string | null = null;
     if (storeId) {
-      const storeRow: any = localDb
-        .prepare('SELECT region_id FROM stores WHERE id = ? OR _local_id = ?')
-        .get(storeId, storeId);
+      const storeRow = await dbQueryOne<{ region_id?: string | null; organization_id?: string | null }>(
+        'SELECT region_id, organization_id FROM stores WHERE (id = ? OR _local_id = ?) AND _deleted = 0 LIMIT 1',
+        [storeId, storeId],
+      );
+      if (storeRow && storeRow.organization_id && String(storeRow.organization_id) !== String(organizationId)) {
+        throw new AppError(403, 'Store does not belong to organization', 'FORBIDDEN_STORE_ACCESS');
+      }
       regionId = storeRow?.region_id || null;
     }
 
     const customerGroup = customerId
-      ? CustomerGroupService.resolveCustomerGroup(customerId, organizationId)
+      ? await CustomerGroupService.resolveCustomerGroup(customerId, organizationId)
       : null;
     const membership = customerId
-      ? CustomerGroupService.getActiveMembership(customerId, organizationId)
+      ? await CustomerGroupService.getActiveMembership(customerId, organizationId)
       : null;
 
-    // 2. Pre-process each line: resolve medicine master & base price hierarchy
+    // 2. Resolve medicine master & base price hierarchy (tenant-isolated)
     const processedBaseLines: Array<{
       medicineId: string;
       medicineName: string;
@@ -83,9 +84,10 @@ export class CommercialEngine {
         throw new AppError(400, `Item quantity must be > 0 (received ${item.quantity})`, 'INVALID_QUANTITY');
       }
 
-      const medRow: any = localDb
-        .prepare('SELECT * FROM medicines WHERE (id = ? OR _local_id = ?) AND _deleted = 0')
-        .get(item.medicine_id, item.medicine_id);
+      const medRow = await dbQueryOne<any>(
+        `SELECT * FROM medicines WHERE (id = ? OR _local_id = ?) AND _deleted = 0 AND ${medOrgScope} LIMIT 1`,
+        [item.medicine_id, item.medicine_id, organizationId, organizationId],
+      );
 
       if (!medRow) {
         throw new AppError(404, `Medicine not found: ${item.medicine_id}`, 'MEDICINE_NOT_FOUND');
@@ -93,13 +95,15 @@ export class CommercialEngine {
 
       const defaultSaleUnit = (medRow.sale_unit || medRow.unit || 'STRIP').toUpperCase();
       const unitType = (item.unit_type || defaultSaleUnit).toUpperCase();
-      const conversionFactor = item.conversion_factor != null
-        ? Number(item.conversion_factor)
-        : (unitType === defaultSaleUnit ? 1.0 : Number(medRow.conversion_factor ?? 1.0));
+      const conversionFactor =
+        item.conversion_factor != null
+          ? Number(item.conversion_factor)
+          : unitType === defaultSaleUnit
+            ? 1.0
+            : Number(medRow.conversion_factor ?? 1.0);
       const baseQuantity = item.quantity * conversionFactor;
 
-      // Base Price Hierarchy Resolution
-      const priceHierarchy = PriceBookService.resolveHierarchy({
+      const priceHierarchy = await PriceBookService.resolveHierarchy({
         organizationId,
         storeId,
         regionId,
@@ -112,9 +116,10 @@ export class CommercialEngine {
         asOfDate,
       });
 
-      const effectiveBasePricePaise = item.manual_unit_price != null
-        ? Money.toPaise(item.manual_unit_price * conversionFactor)
-        : priceHierarchy.basePricePaise;
+      const effectiveBasePricePaise =
+        item.manual_unit_price != null
+          ? Money.toPaise(item.manual_unit_price)
+          : priceHierarchy.basePricePaise;
 
       processedBaseLines.push({
         medicineId: medRow.id || medRow._local_id,
@@ -139,13 +144,13 @@ export class CommercialEngine {
     }
 
     // 3. Evaluate Cart Promotions via PromotionEngine
-    const promoContext = {
+    const promoResult = await PromotionEngine.evaluateCartPromotions({
       organizationId,
       storeId,
       regionId,
       customerId,
       customerGroupId: customerGroup?.id || customerGroup?._local_id || null,
-      cartLines: processedBaseLines.map(l => ({
+      cartLines: processedBaseLines.map((l) => ({
         medicineId: l.medicineId,
         medicineName: l.medicineName,
         category: l.category,
@@ -160,15 +165,13 @@ export class CommercialEngine {
       })),
       asOfDate,
       isOffline,
-    };
+    });
 
-    const promoResult = PromotionEngine.evaluateCartPromotions(promoContext);
-
-    // 4. Calculate Intermediate Lines (incorporating member discount and promo discount)
+    // 4. Calculate Intermediate Lines (promo, member & manual discounts)
     const quoteLines: CommercialLineCalculation[] = [];
     let mrpTotalPaise = 0;
     let basePriceTotalPaise = 0;
-    let totalPromoDiscountPaise = promoResult.totalPromoDiscountPaise;
+    const totalPromoDiscountPaise = promoResult.totalPromoDiscountPaise;
     let totalMembershipDiscountPaise = 0;
     let totalManualDiscountPaise = 0;
     let requiresSupervisorApproval = false;
@@ -181,12 +184,10 @@ export class CommercialEngine {
       mrpTotalPaise += lineMrpTotalPaise;
       basePriceTotalPaise += lineBaseTotalPaise;
 
-      // Promotion discount for this line
       const linePromo = promoResult.lineDiscounts.get(line.medicineId);
       const promoDiscountPaise = linePromo?.discountPaise || 0;
       const freeQty = linePromo?.freeQty || 0;
 
-      // Membership / Customer Group discount
       let memberDiscountPaise = 0;
       if (customerGroup && Number(customerGroup.discount_pct) > 0) {
         const remainingForMember = Math.max(0, lineBaseTotalPaise - promoDiscountPaise);
@@ -194,7 +195,6 @@ export class CommercialEngine {
         totalMembershipDiscountPaise += memberDiscountPaise;
       }
 
-      // Manual discount
       let manualDiscountPaise = 0;
       if (line.requestedDiscountPct > 0) {
         const remainingForManual = Math.max(0, lineBaseTotalPaise - promoDiscountPaise - memberDiscountPaise);
@@ -204,22 +204,9 @@ export class CommercialEngine {
 
       const lineTotalDiscountPaise = promoDiscountPaise + memberDiscountPaise + manualDiscountPaise;
       const netLineTotalPaise = Math.max(0, lineBaseTotalPaise - lineTotalDiscountPaise);
-      const effectiveUnitPricePaise = line.quantity > 0
-        ? Math.round(netLineTotalPaise / line.quantity)
-        : 0;
+      const effectiveUnitPricePaise = line.quantity > 0 ? Math.round(netLineTotalPaise / line.quantity) : 0;
 
-      // GST Calculation for Line
-      const gstCalc = Money.calculateGstSplit(
-        Money.toRupees(netLineTotalPaise),
-        line.gstRate,
-        isInterstate
-      );
-
-      const lineTaxAmountPaise = Money.toPaise(gstCalc.gstAmount);
-      const lineTotalPaise = netLineTotalPaise + lineTaxAmountPaise;
-
-      // Margin Guard Check
-      const marginResult = MarginGuard.evaluate({
+      const marginResult = await MarginGuard.evaluate({
         organizationId,
         storeId,
         medicineId: line.medicineId,
@@ -255,6 +242,9 @@ export class CommercialEngine {
         });
       }
 
+      const lineGst = Money.calculateGstSplit(Money.toRupees(netLineTotalPaise), line.gstRate, isInterstate);
+      const lineTaxAmountPaise = Money.toPaise(lineGst.gstAmount);
+      const lineTotalPaise = netLineTotalPaise + lineTaxAmountPaise;
       const savingsPaise = Math.max(0, lineMrpTotalPaise - netLineTotalPaise);
 
       quoteLines.push({
@@ -284,10 +274,10 @@ export class CommercialEngine {
         taxableAmount: Money.toRupees(netLineTotalPaise),
         gstRate: line.gstRate,
         taxAmountPaise: lineTaxAmountPaise,
-        taxAmount: gstCalc.gstAmount,
-        cgstPaise: Money.toPaise(gstCalc.cgst),
-        sgstPaise: Money.toPaise(gstCalc.sgst),
-        igstPaise: Money.toPaise(gstCalc.igst),
+        taxAmount: lineGst.gstAmount,
+        cgstPaise: Money.toPaise(lineGst.cgst),
+        sgstPaise: Money.toPaise(lineGst.sgst),
+        igstPaise: Money.toPaise(lineGst.igst),
         lineTotalPaise,
         lineTotal: Money.toRupees(lineTotalPaise),
         savingsPaise,
@@ -301,16 +291,20 @@ export class CommercialEngine {
     // 5. Evaluate Coupon Validation
     let couponDiscountPaise = 0;
     let couponValidation = null;
+    const intermediateTaxableSubtotal = quoteLines.reduce((sum, l) => sum + l.taxableAmountPaise, 0);
 
     if (couponCode && couponCode.trim()) {
-      const intermediateTaxableSubtotal = quoteLines.reduce((sum, l) => sum + l.taxableAmountPaise, 0);
-      couponValidation = CouponEngine.validateCoupon({
+      couponValidation = await CouponEngine.validateCoupon({
         organizationId,
         storeId,
         customerId,
         code: couponCode,
         cartSubtotalPaise: intermediateTaxableSubtotal,
-        eligibleMedicineIds: quoteLines.map(l => l.medicineId),
+        eligibleMedicineIds: quoteLines.map((l) => l.medicineId),
+        lineSubtotals: quoteLines.map((l) => ({
+          medicineId: l.medicineId,
+          subtotalPaise: l.taxableAmountPaise,
+        })),
         isOffline,
         asOfDate,
       });
@@ -320,46 +314,118 @@ export class CommercialEngine {
       }
     }
 
-    // 6. Subtotals and Discounts Aggregation
-    const subtotalPaise = basePriceTotalPaise;
-    const totalDiscountPaise = totalPromoDiscountPaise + totalMembershipDiscountPaise + totalManualDiscountPaise + couponDiscountPaise + billDiscountPaise;
-    const taxableAmountPaise = Math.max(0, subtotalPaise - totalDiscountPaise);
+    // 6. Pro-rate Invoice-level Discounts (coupon + bill discount) BEFORE computing GST
+    const cappedBillDiscountPaise = Math.max(0, Math.min(billDiscountPaise, intermediateTaxableSubtotal - couponDiscountPaise));
+    const invoiceLevelDiscountPaise = couponDiscountPaise + cappedBillDiscountPaise;
 
-    // Re-calculate GST across invoice
+    if (invoiceLevelDiscountPaise > 0 && intermediateTaxableSubtotal > 0) {
+      let remainingInvoiceDisc = Math.min(invoiceLevelDiscountPaise, intermediateTaxableSubtotal);
+      let lastPositiveIdx = -1;
+      for (let i = 0; i < quoteLines.length; i++) {
+        if (quoteLines[i].taxableAmountPaise > 0) lastPositiveIdx = i;
+      }
+
+      for (let i = 0; i < quoteLines.length; i++) {
+        const line = quoteLines[i];
+        if (line.taxableAmountPaise <= 0 || remainingInvoiceDisc <= 0) continue;
+        const share =
+          i === lastPositiveIdx
+            ? Math.min(remainingInvoiceDisc, line.taxableAmountPaise)
+            : Math.min(
+                line.taxableAmountPaise,
+                Math.round((invoiceLevelDiscountPaise * line.taxableAmountPaise) / intermediateTaxableSubtotal),
+              );
+        remainingInvoiceDisc -= share;
+        line.taxableAmountPaise = Math.max(0, line.taxableAmountPaise - share);
+        line.taxableAmount = Money.toRupees(line.taxableAmountPaise);
+        line.totalDiscountPaise += share;
+        line.effectiveUnitPricePaise =
+          line.requestedQuantity > 0 ? Math.round(line.taxableAmountPaise / line.requestedQuantity) : 0;
+        line.effectiveUnitPrice = Money.toRupees(line.effectiveUnitPricePaise);
+        line.savingsPaise = Math.max(0, line.mrpPaise * line.requestedQuantity - line.taxableAmountPaise);
+
+        // Re-evaluate MarginGuard after bill-level / coupon discounts so discounts cannot bypass margin & threshold protection
+        const postDiscPct =
+          line.basePricePaise > 0 && line.requestedQuantity > 0
+            ? Money.round2(
+                ((line.basePricePaise * line.requestedQuantity - line.taxableAmountPaise) /
+                  (line.basePricePaise * line.requestedQuantity)) *
+                  100,
+              )
+            : 0;
+        const postMargin = await MarginGuard.evaluate({
+          organizationId,
+          storeId,
+          medicineId: line.medicineId,
+          batchId: processedBaseLines[i]?.batchId,
+          sellingPricePaise: line.effectiveUnitPricePaise,
+          mrpPaise: line.mrpPaise,
+          discountPct: postDiscPct,
+          conversionFactor: line.conversionFactor,
+        });
+        line.margin = postMargin;
+        if (postMargin.requiresSupervisorApproval) {
+          requiresSupervisorApproval = true;
+          line.requiresSupervisorApproval = true;
+          if (postMargin.approvalReason) {
+            if (!approvalReasons.includes(postMargin.approvalReason)) {
+              approvalReasons.push(postMargin.approvalReason);
+            }
+            if (!line.approvalReasons.includes(postMargin.approvalReason)) {
+              line.approvalReasons.push(postMargin.approvalReason);
+            }
+          }
+        }
+      }
+    }
+
+    const subtotalPaise = basePriceTotalPaise;
+    const totalDiscountPaise =
+      totalPromoDiscountPaise +
+      totalMembershipDiscountPaise +
+      totalManualDiscountPaise +
+      invoiceLevelDiscountPaise;
+    const taxableAmountPaise = quoteLines.reduce((sum, l) => sum + l.taxableAmountPaise, 0);
+
+    // Compute GST strictly AFTER all line + invoice discounts
     let totalGstPaise = 0;
     let totalCgstPaise = 0;
     let totalSgstPaise = 0;
     let totalIgstPaise = 0;
 
     for (const line of quoteLines) {
-      // Pro-rate coupon & bill discounts to taxable base of line for exact GST calculation
-      const lineGst = Money.calculateGstSplit(
-        Money.toRupees(line.taxableAmountPaise),
-        line.gstRate,
-        isInterstate
-      );
-      totalGstPaise += Money.toPaise(lineGst.gstAmount);
-      totalCgstPaise += Money.toPaise(lineGst.cgst);
-      totalSgstPaise += Money.toPaise(lineGst.sgst);
-      totalIgstPaise += Money.toPaise(lineGst.igst);
+      const lineGst = Money.calculateGstSplit(Money.toRupees(line.taxableAmountPaise), line.gstRate, isInterstate);
+      line.taxAmountPaise = Money.toPaise(lineGst.gstAmount);
+      line.taxAmount = lineGst.gstAmount;
+      line.cgstPaise = Money.toPaise(lineGst.cgst);
+      line.sgstPaise = Money.toPaise(lineGst.sgst);
+      line.igstPaise = Money.toPaise(lineGst.igst);
+      line.lineTotalPaise = line.taxableAmountPaise + line.taxAmountPaise;
+      line.lineTotal = Money.toRupees(line.lineTotalPaise);
+
+      totalGstPaise += line.taxAmountPaise;
+      totalCgstPaise += line.cgstPaise;
+      totalSgstPaise += line.sgstPaise;
+      totalIgstPaise += line.igstPaise;
     }
 
     const preGrandTotalPaise = taxableAmountPaise + totalGstPaise;
 
-    // 7. Loyalty Redemption Calculation
+    // 7. Loyalty Redemption & Earn Evaluation (respecting program exclusion flags)
     let loyaltyRedeemedPaise = 0;
     let loyaltyCreditsRedeemed = 0;
     let availableLoyaltyCredits = 0;
     let availableLoyaltyValuePaise = 0;
+    let earnableSpendPaise = taxableAmountPaise;
 
     if (customerId) {
-      const loyaltyAccount = LoyaltyEngine.getOrCreateAccount(organizationId, customerId);
-      const loyaltyProgram = LoyaltyEngine.getOrCreateProgram(organizationId);
+      const loyaltyAccount = await LoyaltyEngine.getOrCreateAccount(organizationId, customerId);
+      const loyaltyProgram = await LoyaltyEngine.getOrCreateProgram(organizationId);
       availableLoyaltyCredits = Number(loyaltyAccount.available_balance || 0);
       availableLoyaltyValuePaise = availableLoyaltyCredits * Number(loyaltyProgram.redemption_rate_paise_per_credit);
 
       if (redeemLoyaltyCredits > 0) {
-        const redeemCalc = LoyaltyEngine.calculateRedemption({
+        const redeemCalc = await LoyaltyEngine.calculateRedemption({
           organizationId,
           customerId,
           requestedCredits: redeemLoyaltyCredits,
@@ -371,33 +437,45 @@ export class CommercialEngine {
           loyaltyRedeemedPaise = redeemCalc.monetaryValuePaise;
         }
       }
+
+      const includeTaxesInEarn = !(
+        loyaltyProgram.exclude_taxes_from_earn === true ||
+        Number(loyaltyProgram.exclude_taxes_from_earn) === 1
+      );
+      const excludeDiscountedItems =
+        loyaltyProgram.exclude_discounted_items === true ||
+        Number(loyaltyProgram.exclude_discounted_items) === 1;
+
+      earnableSpendPaise = quoteLines.reduce((sum, l) => {
+        if (excludeDiscountedItems && l.totalDiscountPaise > 0) return sum;
+        return sum + (includeTaxesInEarn ? l.lineTotalPaise : l.taxableAmountPaise);
+      }, 0);
+      earnableSpendPaise = Math.max(0, earnableSpendPaise - loyaltyRedeemedPaise);
     }
 
     const finalPayablePaise = Math.max(0, preGrandTotalPaise - loyaltyRedeemedPaise);
-
-    // Standard commercial half-up 50-paise round-off
     const roundedPayableRs = Math.round(Money.toRupees(finalPayablePaise));
     const grandTotalPaise = Money.toPaise(roundedPayableRs);
     const roundOffPaise = grandTotalPaise - finalPayablePaise;
 
-    // Loyalty Earning calculation on eligible paid value
     const earnCalc = customerId
-      ? LoyaltyEngine.calculateEarning({
+      ? await LoyaltyEngine.calculateEarning({
           organizationId,
           customerId,
-          eligibleSpendPaise: taxableAmountPaise,
+          eligibleSpendPaise: earnableSpendPaise,
           asOfDate,
         })
       : { creditsEarned: 0 };
 
     const totalSavingsPaise = Math.max(0, mrpTotalPaise - grandTotalPaise);
 
-    // Overall Gross Margin
-    const totalAcquisitionCostPaise = quoteLines.reduce((acc, l) => acc + (l.margin.costPaise * l.requestedQuantity), 0);
+    const totalAcquisitionCostPaise = quoteLines.reduce(
+      (acc, l) => acc + l.margin.costPaise * l.requestedQuantity,
+      0,
+    );
     const overallGrossMarginPaise = taxableAmountPaise - totalAcquisitionCostPaise;
-    const overallGrossMarginPct = taxableAmountPaise > 0
-      ? Money.round2((overallGrossMarginPaise / taxableAmountPaise) * 100)
-      : 0;
+    const overallGrossMarginPct =
+      taxableAmountPaise > 0 ? Money.round2((overallGrossMarginPaise / taxableAmountPaise) * 100) : 0;
 
     return {
       lines: quoteLines,
@@ -452,9 +530,6 @@ export class CommercialEngine {
     };
   }
 
-  /**
-   * Helper: empty quote structure
-   */
   private static emptyQuoteResult(): CommercialQuoteResult {
     return {
       lines: [],

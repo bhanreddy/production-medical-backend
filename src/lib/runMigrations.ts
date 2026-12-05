@@ -5,14 +5,32 @@ import { logger } from './logger';
 
 const MIGRATIONS_DIR = path.join(__dirname, '../../migrations');
 
-/** Apply idempotent SQL migrations from backend/migrations (sorted by filename). */
+/** Deterministic dependency order while preserving existing _app_migrations names. */
+export function sortMigrationFiles(files: string[]): string[] {
+  const rank = (name: string): [number, number, string] => {
+    if (name.startsWith('000_')) return [0, 0, name];
+    if (name.startsWith('00_')) return [0, 1, name];
+    if (name === 'phase_789_features.sql') return [4, 5, name];
+    if (name === 'v1_offline_sync.sql') return [4, 6, name];
+    const m = name.match(/^(\d+)_/);
+    if (m) return [Number(m[1]), 0, name];
+    return [10_000, 0, name];
+  };
+  return [...files].sort((a, b) => {
+    const ra = rank(a);
+    const rb = rank(b);
+    return ra[0] - rb[0] || ra[1] - rb[1] || ra[2].localeCompare(rb[2]);
+  });
+}
+
+/** Apply idempotent SQL migrations from backend/migrations in dependency order. */
 export async function runPendingMigrations(): Promise<void> {
   if (!fs.existsSync(MIGRATIONS_DIR)) {
     logger.warn('Migrations directory not found', { dir: MIGRATIONS_DIR });
     return;
   }
 
-  const files = fs.readdirSync(MIGRATIONS_DIR).filter(f => f.endsWith('.sql')).sort();
+  const files = sortMigrationFiles(fs.readdirSync(MIGRATIONS_DIR).filter(f => f.endsWith('.sql')));
   // A shared transaction lock keeps concurrent replicas from applying the same
   // migration. SQL changes and their ledger entries commit or roll back together.
   await sql.begin(async tx => {

@@ -2,26 +2,58 @@ import { serve } from 'https://deno.land/std@0.168.0/http/server.ts'
 import { supabaseAdmin } from '../_shared/supabase.ts'
 import { sendPushNotifications } from '../_shared/pushNotification.ts'
 
+function timingSafeBearerMatch(authHeader: string | null, expectedSecret: string): boolean {
+  if (!authHeader || !expectedSecret) return false
+  const expected = `Bearer ${expectedSecret}`
+  const enc = new TextEncoder()
+  const a = enc.encode(authHeader)
+  const b = enc.encode(expected)
+  if (a.length !== b.length) return false
+  let diff = 0
+  for (let i = 0; i < a.length; i++) diff |= a[i] ^ b[i]
+  return diff === 0
+}
+
+function formatIstDate(date = new Date()): string {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Kolkata',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(date)
+  const val = (t: string) => parts.find((p) => p.type === t)?.value || ''
+  return `${val('year')}-${val('month')}-${val('day')}`
+}
+
 serve(async (req: Request) => {
-  // Verify this is called from Supabase scheduler (not a random HTTP request)
-  const authHeader = req.headers.get('Authorization')
-  if (authHeader !== `Bearer ${Deno.env.get('CRON_SECRET')}`) {
+  const cronSecret = Deno.env.get('CRON_SECRET')?.trim()
+  if (!cronSecret) {
+    console.error('daily-alerts misconfigured: CRON_SECRET is unset')
+    return new Response('Server misconfigured', { status: 500 })
+  }
+  if (!timingSafeBearerMatch(req.headers.get('Authorization'), cronSecret)) {
     return new Response('Unauthorized', { status: 401 })
   }
 
   try {
-    // 1. Get all active clinics
-    const { data: clinics } = await supabaseAdmin
+    const { data: clinics, error: clinicsErr } = await supabaseAdmin
       .from('clinics')
       .select('id, name')
       .eq('is_active', true)
+      .is('deleted_at', null)
 
-    if (!clinics?.length) return new Response('No active clinics', { status: 200 })
+    if (clinicsErr) throw clinicsErr
+    if (!clinics?.length) {
+      return new Response(JSON.stringify({ sent: 0, clinics: 0 }), {
+        headers: { 'Content-Type': 'application/json' },
+      })
+    }
 
+    const todayIst = formatIstDate()
+    const thirtyDaysOut = formatIstDate(new Date(Date.now() + 30 * 86400000))
     const allMessages: any[] = []
 
     for (const clinic of clinics) {
-      // 2. Get all active device tokens for this clinic
       const { data: tokens } = await supabaseAdmin
         .from('device_tokens')
         .select('expo_push_token, user_id')
@@ -29,29 +61,52 @@ serve(async (req: Request) => {
         .eq('is_active', true)
 
       if (!tokens?.length) continue
+      const pushTokens = tokens.map((t: any) => t.expo_push_token).filter(Boolean)
+      if (!pushTokens.length) continue
 
-      const pushTokens = tokens.map((t: any) => t.expo_push_token)
-
-      // 3. Low stock count
-      const { count: lowStockCount } = await supabaseAdmin
-        .from('low_stock_alerts')
-        .select('*', { count: 'exact', head: true })
+      // Compute accurate live low-stock medicines directly from medicines + active batches
+      const { data: medThresholds } = await supabaseAdmin
+        .from('medicines')
+        .select('id, low_stock_threshold')
         .eq('clinic_id', clinic.id)
+        .eq('is_active', true)
+        .is('deleted_at', null)
 
-      // 4. Critical expiry count (≤30 days)
-      const thirtyDaysOut = new Date()
-      thirtyDaysOut.setDate(thirtyDaysOut.getDate() + 30)
+      const { data: activeBatches } = await supabaseAdmin
+        .from('medicine_batches')
+        .select('medicine_id, quantity_remaining')
+        .eq('clinic_id', clinic.id)
+        .is('deleted_at', null)
+        .gt('quantity_remaining', 0)
+
+      const stockByMedicine = new Map<string, number>()
+      for (const b of activeBatches || []) {
+        stockByMedicine.set(
+          b.medicine_id,
+          (stockByMedicine.get(b.medicine_id) || 0) + Number(b.quantity_remaining || 0),
+        )
+      }
+
+      let lowStockCount = 0
+      for (const med of medThresholds || []) {
+        const threshold = Number(med.low_stock_threshold || 10)
+        if (threshold > 0 && (stockByMedicine.get(med.id) || 0) <= threshold) {
+          lowStockCount++
+        }
+      }
+
+      // Critical expiry count (within next 30 IST days)
       const { count: expiryCount } = await supabaseAdmin
         .from('medicine_batches')
         .select('*', { count: 'exact', head: true })
         .eq('clinic_id', clinic.id)
-        .lte('expiry_date', thirtyDaysOut.toISOString().split('T')[0])
-        .gte('expiry_date', new Date().toISOString().split('T')[0])
+        .is('deleted_at', null)
+        .lte('expiry_date', thirtyDaysOut)
+        .gte('expiry_date', todayIst)
         .gt('quantity_remaining', 0)
 
-      // 5. Build and push low stock alert
-      if (lowStockCount && lowStockCount > 0) {
-        pushTokens.forEach(token => {
+      if (lowStockCount > 0) {
+        for (const token of pushTokens) {
           allMessages.push({
             to: token,
             title: '⚠️ Low Stock Alert',
@@ -59,14 +114,13 @@ serve(async (req: Request) => {
             data: { type: 'low_stock', clinic_id: clinic.id },
             channelId: 'alerts',
             priority: 'high',
-            badge: (lowStockCount || 0) + (expiryCount || 0),
+            badge: lowStockCount + (expiryCount || 0),
           })
-        })
+        }
       }
 
-      // 6. Build and push expiry alert
       if (expiryCount && expiryCount > 0) {
-        pushTokens.forEach(token => {
+        for (const token of pushTokens) {
           allMessages.push({
             to: token,
             title: '🔴 Expiry Alert',
@@ -75,21 +129,23 @@ serve(async (req: Request) => {
             channelId: 'alerts',
             priority: 'high',
           })
-        })
+        }
       }
     }
 
-    // 7. Send all notifications in batches
     if (allMessages.length > 0) {
       await sendPushNotifications(allMessages)
     }
 
     return new Response(
       JSON.stringify({ sent: allMessages.length, clinics: clinics.length }),
-      { headers: { 'Content-Type': 'application/json' } }
+      { headers: { 'Content-Type': 'application/json' } },
     )
   } catch (err: any) {
     console.error('daily-alerts error:', err)
-    return new Response(JSON.stringify({ error: err.message }), { status: 500 })
+    return new Response(JSON.stringify({ error: 'Failed to process daily alerts' }), {
+      status: 500,
+      headers: { 'Content-Type': 'application/json' },
+    })
   }
 })

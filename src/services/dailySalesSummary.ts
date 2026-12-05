@@ -1,6 +1,7 @@
 import { queryRaw } from '../lib/postgresDb';
 import { supabaseAdmin } from '../config/supabase';
 import { Money } from '../lib/money';
+import { logger } from '../lib/logger';
 
 export interface DailySalesSummaryRow {
   clinic_id: string;
@@ -31,7 +32,7 @@ export const DailySalesSummaryService = {
         await queryRaw('REFRESH MATERIALIZED VIEW daily_sales_summary');
         return true;
       } catch (innerErr) {
-        console.warn('daily_sales_summary refresh fallback:', innerErr);
+        logger.warn('daily_sales_summary refresh fallback', { message: innerErr instanceof Error ? innerErr.message : String(innerErr) });
         return false;
       }
     }
@@ -79,30 +80,30 @@ export const DailySalesSummaryService = {
       // Fall through to direct query fallback
     }
 
-    // Direct aggregation fallback from sales table
-    const liveConditions = ['clinic_id = ?', '_deleted = 0', 'is_return = false'];
+    // Direct aggregation fallback from sales table (Asia/Kolkata local date & net returns)
+    const liveConditions = ['clinic_id = ?', 'deleted_at IS NULL'];
     const liveParams: any[] = [clinicId];
 
     if (fromDate) {
-      liveConditions.push('created_at >= ?');
+      liveConditions.push("(COALESCE(sale_date, created_at) AT TIME ZONE 'Asia/Kolkata')::date >= ?::date");
       liveParams.push(fromDate);
     }
     if (toDate) {
-      liveConditions.push('created_at <= ?');
+      liveConditions.push("(COALESCE(sale_date, created_at) AT TIME ZONE 'Asia/Kolkata')::date <= ?::date");
       liveParams.push(toDate);
     }
 
     const liveRows = await queryRaw<any>(
       `SELECT clinic_id,
-              (created_at::date)::text AS sale_day,
-              COUNT(*)::int AS bill_count,
-              COALESCE(SUM(net_amount), 0)::numeric AS revenue,
-              COALESCE(SUM(gst_amount), 0)::numeric AS gst_total,
-              COALESCE(AVG(net_amount), 0)::numeric AS avg_basket,
-              COUNT(DISTINCT customer_id)::int AS unique_customers
+              ((COALESCE(sale_date, created_at) AT TIME ZONE 'Asia/Kolkata')::date)::text AS sale_day,
+              COUNT(*) FILTER (WHERE COALESCE(is_return, false) = false)::int AS bill_count,
+              COALESCE(SUM(CASE WHEN COALESCE(is_return, false) THEN -ABS(net_amount) ELSE net_amount END), 0)::numeric AS revenue,
+              COALESCE(SUM(CASE WHEN COALESCE(is_return, false) THEN -ABS(gst_amount) ELSE gst_amount END), 0)::numeric AS gst_total,
+              COALESCE(AVG(CASE WHEN COALESCE(is_return, false) = false THEN net_amount END), 0)::numeric AS avg_basket,
+              COUNT(DISTINCT customer_id) FILTER (WHERE COALESCE(is_return, false) = false)::int AS unique_customers
        FROM sales
        WHERE ${liveConditions.join(' AND ')}
-       GROUP BY clinic_id, (created_at::date)
+       GROUP BY clinic_id, ((COALESCE(sale_date, created_at) AT TIME ZONE 'Asia/Kolkata')::date)
        ORDER BY sale_day ASC`,
       liveParams
     );

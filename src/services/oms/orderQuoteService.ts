@@ -1,13 +1,11 @@
 // orderQuoteService.ts — Server-Side Commercial Quote Adapter for OMS
-import { localDb } from '../../local-db';
-import { localMutate } from '../../lib/localMutate';
+import { dbMutate, dbQuery, dbQueryOne } from '../../lib/repo';
 import { v4 as uuidv4 } from 'uuid';
 import { Money } from '../../lib/money';
 import { CommercialEngine } from '../commercial/commercialEngine';
 import { CustomerGroupService } from '../commercial/customerGroupService';
 import {
   CommercialQuoteResult,
-  CommercialQuoteContext,
 } from '../../domain/commercialTypes';
 import { FulfilmentType } from '../../domain/orderTypes';
 import { AppError } from '../../lib/appError';
@@ -67,13 +65,13 @@ export class OrderQuoteService {
   /**
    * Calculate delivery fee based on fulfilment type, cart total, and membership
    */
-  static calculateDeliveryCharge(params: {
+  static async calculateDeliveryCharge(params: {
     organizationId: string;
     customerId?: string | null;
     fulfilmentType: FulfilmentType;
     cartSubtotalPaise: number;
     overrideFeePaise?: number | null;
-  }): number {
+  }): Promise<number> {
     const { organizationId, customerId, fulfilmentType, cartSubtotalPaise, overrideFeePaise } = params;
 
     if (fulfilmentType !== 'HOME_DELIVERY') {
@@ -86,7 +84,7 @@ export class OrderQuoteService {
 
     // Check if customer has Premium or VIP membership with free delivery benefit
     if (customerId) {
-      const membership = CustomerGroupService.getActiveMembership(customerId, organizationId);
+      const membership = await CustomerGroupService.getActiveMembership(customerId, organizationId);
       if (membership && (membership.membership_type === 'PREMIUM' || membership.tier === 'PLATINUM')) {
         return 0;
       }
@@ -103,12 +101,11 @@ export class OrderQuoteService {
   /**
    * Generate authoritative server-side order quote using Task 3 Commercial Engine
    */
-  static generateQuote(request: OrderQuoteRequest): OrderQuoteResponse {
+  static async generateQuote(request: OrderQuoteRequest): Promise<OrderQuoteResponse> {
     const {
       organizationId,
       storeId = null,
       customerId = null,
-      channel = 'RETAIL',
       fulfilmentType = 'STORE_PICKUP',
       items,
       couponCode = null,
@@ -122,7 +119,7 @@ export class OrderQuoteService {
     }
 
     // Delegate product & pricing math to Commercial Engine
-    const commercialQuote = CommercialEngine.quoteCommercialCart({
+    const commercialQuote = await CommercialEngine.quoteCommercialCart({
       organizationId,
       storeId,
       customerId,
@@ -133,7 +130,7 @@ export class OrderQuoteService {
     });
 
     // Compute Delivery Charge
-    const deliveryChargePaise = this.calculateDeliveryCharge({
+    const deliveryChargePaise = await this.calculateDeliveryCharge({
       organizationId,
       customerId,
       fulfilmentType,
@@ -157,14 +154,15 @@ export class OrderQuoteService {
 
     const quoteId = uuidv4();
 
-    // Determine if any item requires prescription
+    // Determine if any item requires prescription (batch lookup)
+    const medIds = Array.from(new Set(items.map(it => it.medicine_id).filter(Boolean)));
     let hasPrescriptionMedication = false;
-    for (const it of items) {
-      const med: any = localDb.prepare('SELECT prescription_required FROM medicines WHERE id = ? OR _local_id = ?').get(it.medicine_id, it.medicine_id);
-      if (med?.prescription_required) {
-        hasPrescriptionMedication = true;
-        break;
-      }
+    if (medIds.length > 0) {
+      const medRows = await dbQuery<{ prescription_required?: number | boolean }>(
+        `SELECT prescription_required FROM medicines WHERE (id IN (${medIds.map(() => '?').join(',')}) OR _local_id IN (${medIds.map(() => '?').join(',')})) AND organization_id = ? AND _deleted = 0`,
+        [...medIds, ...medIds, organizationId]
+      );
+      hasPrescriptionMedication = medRows.some(m => Boolean(m.prescription_required));
     }
 
     return {
@@ -199,11 +197,11 @@ export class OrderQuoteService {
   /**
    * Store immutable commercial snapshot on order confirmation
    */
-  static saveCommercialSnapshot(orderId: string, organizationId: string, quote: OrderQuoteResponse): string {
+  static async saveCommercialSnapshot(orderId: string, organizationId: string, quote: OrderQuoteResponse): Promise<string> {
     const snapshotId = uuidv4();
     const nowIso = new Date().toISOString();
 
-    localMutate({
+    await dbMutate({
       table: 'order_commercial_snapshots',
       operation: 'INSERT',
       data: {
@@ -223,10 +221,11 @@ export class OrderQuoteService {
   /**
    * Retrieve snapshot for order
    */
-  static getCommercialSnapshot(orderId: string, organizationId: string): OrderQuoteResponse | null {
-    const row: any = localDb
-      .prepare('SELECT quote_json FROM order_commercial_snapshots WHERE order_id = ? AND organization_id = ?')
-      .get(orderId, organizationId);
+  static async getCommercialSnapshot(orderId: string, organizationId: string): Promise<OrderQuoteResponse | null> {
+    const row = await dbQueryOne<{ quote_json?: string }>(
+      'SELECT quote_json FROM order_commercial_snapshots WHERE order_id = ? AND organization_id = ?',
+      [orderId, organizationId]
+    );
 
     if (!row || !row.quote_json) return null;
     return JSON.parse(row.quote_json);

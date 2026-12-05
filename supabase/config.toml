@@ -4,5 +4,8 @@ verify_jwt = false
 [functions.refill-reminders]
 verify_jwt = false
 
-# Cron: daily-alerts at 8:00 AM IST (2:30 AM UTC)
-# Cron: refill-reminders at 9:00 AM IST (3:30 AM UTC)
+# Scheduler deployment notes:
+# Configure Supabase pg_cron / net.http_post OR an authenticated scheduler invoking:
+# - POST /functions/v1/daily-alerts at 8:00 AM IST (30 2 * * * UTC) with Authorization: Bearer <CRON_SECRET>
+# - POST /functions/v1/refill-reminders at 9:00 AM IST (30 3 * * * UTC) with Authorization: Bearer <CRON_SECRET>
+# CRON_SECRET must be set in Supabase Edge Function secrets before enabling cron triggers.

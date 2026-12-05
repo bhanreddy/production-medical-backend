@@ -1,10 +1,9 @@
 // stockTransferService.ts — Enterprise Stock Transfer Document Lifecycle Engine
-import { localDb } from '../../local-db';
-import { localMutate } from '../../lib/localMutate';
+import { dbQuery, dbQueryOne, dbMutate, isPostgresActive, withDbTransaction } from '../../lib/repo';
+import { AppError } from '../../lib/appError';
 import { v4 as uuidv4 } from 'uuid';
 import {
   StockTransfer,
-  StockTransferItem,
   TransferType,
   TransferPriority,
   TransferSourceReason,
@@ -15,11 +14,24 @@ import { LocationService } from './locationService';
 import { TransferPolicyService } from './transferPolicyService';
 import { TransferAllocationService } from './transferAllocationService';
 
+const ROLE_WEIGHT: Record<string, number> = {
+  SYSTEM: 100,
+  SUPER_ADMIN: 10,
+  OWNER: 10,
+  ADMIN: 10,
+  HQ_PROCUREMENT: 5,
+  REGIONAL_MANAGER: 4,
+  STORE_MANAGER: 3,
+  PHARMACIST: 2,
+  STAFF: 1,
+  CASHIER: 1,
+};
+
 export class StockTransferService {
   /**
    * Create a new Stock Transfer in DRAFT or REQUESTED status
    */
-  static createTransfer(params: {
+  static async createTransfer(params: {
     organizationId: string;
     transferType: TransferType;
     sourceLocationType: LocationType;
@@ -40,7 +52,7 @@ export class StockTransferService {
       requestedQuantity: number;
       notes?: string;
     }>;
-  }): StockTransfer {
+  }): Promise<StockTransfer> {
     const {
       organizationId,
       transferType,
@@ -58,359 +70,467 @@ export class StockTransferService {
       items,
     } = params;
 
-    // Organization validation & Isolation
-    const sourceLoc = LocationService.resolveLocation(sourceLocationType, sourceLocationId, organizationId);
-    const destLoc = LocationService.resolveLocation(destinationLocationType, destinationLocationId, organizationId);
-
-    if (sourceLoc.organizationId !== destLoc.organizationId && organizationId !== 'default-org') {
-      throw new Error(`Cross-organization transfer blocked between ${sourceLoc.organizationId} and ${destLoc.organizationId}`);
+    if (!organizationId || organizationId === 'default-org') {
+      throw new AppError(400, 'Valid organizationId is required');
     }
 
-    if (sourceLocationType === destinationLocationType && sourceLocationId === destinationLocationId) {
-      throw new Error('Source location and destination location cannot be identical');
+    const sourceLoc = await LocationService.resolveLocation(sourceLocationType, sourceLocationId, organizationId);
+    const destLoc = await LocationService.resolveLocation(destinationLocationType, destinationLocationId, organizationId);
+
+    if (sourceLoc.organizationId !== destLoc.organizationId) {
+      throw new AppError(
+        403,
+        `Cross-organization transfer blocked between ${sourceLoc.organizationId} and ${destLoc.organizationId}`
+      );
     }
 
-    if (items.length === 0) {
-      throw new Error('Transfer must include at least one medicine item');
+    if (sourceLocationType === destinationLocationType && sourceLoc.id === destLoc.id) {
+      throw new AppError(400, 'Source location and destination location cannot be identical');
     }
 
-    // Idempotency protection
-    if (idempotencyKey) {
-      const existing: any = localDb
-        .prepare('SELECT * FROM stock_transfers WHERE idempotency_key = ? AND _deleted = 0')
-        .get(idempotencyKey);
-      if (existing) {
-        return this.getTransferById(existing.id, organizationId)!;
+    if (!items || items.length === 0) {
+      throw new AppError(400, 'Transfer must include at least one medicine item');
+    }
+
+    for (const item of items) {
+      if (!Number.isFinite(Number(item.requestedQuantity)) || Number(item.requestedQuantity) <= 0) {
+        throw new AppError(400, `Invalid requestedQuantity for medicine ${item.medicineId}`);
+      }
+      if (item.conversionFactor !== undefined && (!Number.isFinite(Number(item.conversionFactor)) || Number(item.conversionFactor) <= 0)) {
+        throw new AppError(400, `Invalid conversionFactor for medicine ${item.medicineId}`);
       }
     }
 
-    const transferId = uuidv4();
-    const nowIso = new Date().toISOString();
-    const customPrefix = `${sourceLoc.code || 'SRC'}/${destLoc.code || 'DST'}/TRF`;
-    const transferNumber = DocumentNumberingService.generate({
-      organizationId,
-      storeId: sourceLocationType === 'STORE' ? sourceLocationId : null,
-      documentType: 'TRANSFER',
-      customPrefix,
-    });
+    return await withDbTransaction(async () => {
+      if (idempotencyKey) {
+        const existing = await dbQueryOne<any>(
+          'SELECT * FROM stock_transfers WHERE idempotency_key = ? AND organization_id = ? AND _deleted = 0',
+          [idempotencyKey, organizationId]
+        );
+        if (existing) {
+          return (await this.getTransferById(existing.id, organizationId))!;
+        }
+      }
 
-    let totalQuantity = 0;
-    let totalEstimatedValuePaise = 0;
+      const transferId = uuidv4();
+      const nowIso = new Date().toISOString();
+      const customPrefix = `${sourceLoc.code || 'SRC'}/${destLoc.code || 'DST'}/TRF`;
+      const transferNumber = await DocumentNumberingService.generate({
+        organizationId,
+        storeId: sourceLocationType === 'STORE' ? sourceLoc.id : null,
+        documentType: 'TRANSFER',
+        customPrefix,
+      });
 
-    const transfer = localMutate({
-      table: 'stock_transfers',
-      operation: 'INSERT',
-      data: {
-        id: transferId,
-        _local_id: transferId,
-        organization_id: organizationId,
-        transfer_number: transferNumber,
-        transfer_type: transferType,
-        source_location_type: sourceLocationType,
-        source_location_id: sourceLocationId,
-        destination_location_type: destinationLocationType,
-        destination_location_id: destinationLocationId,
-        source_name: sourceLoc.name,
-        destination_name: destLoc.name,
-        priority,
-        reason,
-        status: 'REQUESTED',
-        stock_state_transferred: stockStateTransferred,
-        total_items: items.length,
-        total_quantity_requested: 0,
-        total_value_paise: 0,
-        requested_by: requestedBy,
-        requested_at: nowIso,
-        required_by_date: requiredByDate || null,
-        notes: notes || null,
-        idempotency_key: idempotencyKey || null,
-      },
-    });
+      let totalQuantity = 0;
+      let totalEstimatedValuePaise = 0;
 
-    for (const item of items) {
-      const med: any = localDb
-        .prepare('SELECT * FROM medicines WHERE id = ? OR _local_id = ?')
-        .get(item.medicineId, item.medicineId);
+      // Validate medicines belong to this organization before inserting lines
+      const resolvedItems: Array<{
+        itemId: string;
+        medicineId: string;
+        medicineName: string;
+        requestedUnit: string;
+        convFactor: number;
+        requestedQuantity: number;
+        baseQty: number;
+        unitCost: number;
+        lineValue: number;
+        notes: string | null;
+      }> = [];
 
-      const convFactor = item.conversionFactor || 1.0;
-      const baseQty = item.requestedQuantity * convFactor;
-      const unitCost = Math.round(Number(med?.purchase_price || 0) * 100);
-      const lineValue = Math.round(baseQty * unitCost);
+      for (const item of items) {
+        const med = await dbQueryOne<any>(
+          `SELECT * FROM medicines
+           WHERE (id = ? OR _local_id = ?)
+             AND (organization_id = ? OR clinic_id IN (SELECT clinic_id FROM stores WHERE organization_id = ? AND _deleted = 0))
+             AND _deleted = 0
+           LIMIT 1`,
+          [item.medicineId, item.medicineId, organizationId, organizationId]
+        );
+        if (!med) {
+          throw new AppError(404, `Medicine ${item.medicineId} not found in organization`);
+        }
 
-      totalQuantity += baseQty;
-      totalEstimatedValuePaise += lineValue;
+        const convFactor = Number(item.conversionFactor || 1.0);
+        const requestedQty = Number(item.requestedQuantity);
+        const baseQty = requestedQty * convFactor;
+        const unitCost = Math.round(Number(med.purchase_price || 0) * 100);
+        const lineValue = Math.round(baseQty * unitCost);
 
-      const itemId = uuidv4();
-      localMutate({
-        table: 'stock_transfer_items',
+        totalQuantity += baseQty;
+        totalEstimatedValuePaise += lineValue;
+
+        resolvedItems.push({
+          itemId: uuidv4(),
+          medicineId: med.id,
+          medicineName: med.name || 'Unknown Item',
+          requestedUnit: item.requestedUnit || 'strip',
+          convFactor,
+          requestedQuantity: requestedQty,
+          baseQty,
+          unitCost,
+          lineValue,
+          notes: item.notes || null,
+        });
+      }
+
+      await dbMutate({
+        table: 'stock_transfers',
         operation: 'INSERT',
         data: {
-          id: itemId,
-          _local_id: itemId,
-          transfer_id: transferId,
+          id: transferId,
+          _local_id: transferId,
           organization_id: organizationId,
-          medicine_id: item.medicineId,
-          medicine_name: med?.name || 'Unknown Item',
-          requested_unit: item.requestedUnit || 'strip',
-          conversion_factor: convFactor,
-          requested_quantity: item.requestedQuantity,
-          base_quantity_requested: baseQty,
-          unit_cost_paise: unitCost,
-          total_value_paise: lineValue,
-          notes: item.notes || null,
+          transfer_number: transferNumber,
+          transfer_type: transferType,
+          source_location_type: sourceLocationType,
+          source_location_id: sourceLoc.id,
+          destination_location_type: destinationLocationType,
+          destination_location_id: destLoc.id,
+          source_name: sourceLoc.name,
+          destination_name: destLoc.name,
+          priority,
+          reason,
+          status: 'REQUESTED',
+          stock_state_transferred: stockStateTransferred,
+          total_items: resolvedItems.length,
+          total_quantity_requested: totalQuantity,
+          total_value_paise: totalEstimatedValuePaise,
+          requested_by: requestedBy,
+          requested_at: nowIso,
+          required_by_date: requiredByDate || null,
+          notes: notes || null,
+          idempotency_key: idempotencyKey || null,
         },
       });
-    }
 
-    localMutate({
-      table: 'stock_transfers',
-      operation: 'UPDATE',
-      data: {
-        _local_id: transferId,
-        total_quantity_requested: totalQuantity,
-        total_value_paise: totalEstimatedValuePaise,
-      },
-    });
+      for (const ri of resolvedItems) {
+        await dbMutate({
+          table: 'stock_transfer_items',
+          operation: 'INSERT',
+          data: {
+            id: ri.itemId,
+            _local_id: ri.itemId,
+            transfer_id: transferId,
+            organization_id: organizationId,
+            medicine_id: ri.medicineId,
+            medicine_name: ri.medicineName,
+            requested_unit: ri.requestedUnit,
+            conversion_factor: ri.convFactor,
+            requested_quantity: ri.requestedQuantity,
+            base_quantity_requested: ri.baseQty,
+            unit_cost_paise: ri.unitCost,
+            total_value_paise: ri.lineValue,
+            notes: ri.notes,
+          },
+        });
+      }
 
-    // Write audit event
-    localMutate({
-      table: 'transfer_events',
-      operation: 'INSERT',
-      data: {
-        id: uuidv4(),
-        transfer_id: transferId,
-        organization_id: organizationId,
-        event_type: 'REQUESTED',
-        from_status: 'DRAFT',
-        to_status: 'REQUESTED',
-        performed_by: requestedBy,
-        notes: `Created transfer request for ${items.length} SKUs`,
-      },
-    });
-
-    // Check policy auto-approval
-    const policyRole = TransferPolicyService.getRequiredApprovalRole(
-      organizationId,
-      totalEstimatedValuePaise,
-      transferType
-    );
-    if (policyRole === 'AUTO') {
-      return this.approveTransfer({
-        transferId,
-        organizationId,
-        approvedBy: 'SYSTEM_AUTO',
-        userRole: 'SYSTEM',
+      await dbMutate({
+        table: 'transfer_events',
+        operation: 'INSERT',
+        data: {
+          id: uuidv4(),
+          transfer_id: transferId,
+          organization_id: organizationId,
+          event_type: 'REQUESTED',
+          from_status: 'DRAFT',
+          to_status: 'REQUESTED',
+          performed_by: requestedBy,
+          notes: `Created transfer request for ${resolvedItems.length} SKUs`,
+        },
       });
-    }
 
-    return this.getTransferById(transferId, organizationId)!;
+      const policyRole = await TransferPolicyService.getRequiredApprovalRole(
+        organizationId,
+        totalEstimatedValuePaise,
+        transferType
+      );
+      if (policyRole === 'AUTO') {
+        return await this.approveTransfer({
+          transferId,
+          organizationId,
+          approvedBy: 'SYSTEM_AUTO',
+          userRole: 'SYSTEM',
+        });
+      }
+
+      return (await this.getTransferById(transferId, organizationId))!;
+    });
   }
 
   /**
-   * Approve a transfer request
+   * Approve a transfer request (validating approval tier authority & Maker-Checker)
    */
-  static approveTransfer(params: {
+  static async approveTransfer(params: {
     transferId: string;
     organizationId: string;
     approvedBy: string;
     userRole?: string;
-  }): StockTransfer {
+  }): Promise<StockTransfer> {
     const { transferId, organizationId, approvedBy, userRole } = params;
 
-    const transfer: any = localDb
-      .prepare(
-        `SELECT * FROM stock_transfers 
-         WHERE (id = ? OR _local_id = ?) AND (organization_id = ?) AND _deleted = 0`
-      )
-      .get(transferId, transferId, organizationId);
+    return await withDbTransaction(async () => {
+      const transfer = await dbQueryOne<any>(
+        `SELECT * FROM stock_transfers
+         WHERE (id = ? OR _local_id = ?) AND organization_id = ? AND _deleted = 0
+         ${isPostgresActive() ? 'FOR UPDATE' : ''}`,
+        [transferId, transferId, organizationId]
+      );
 
-    if (!transfer) throw new Error(`Transfer not found: ${transferId}`);
+      if (!transfer) throw new AppError(404, `Transfer not found: ${transferId}`);
 
-    if (transfer.status !== 'REQUESTED' && transfer.status !== 'PENDING_APPROVAL') {
-      throw new Error(`Cannot approve transfer in status: ${transfer.status}`);
-    }
-
-    const policy = TransferPolicyService.getPolicy(organizationId);
-
-    // Maker-checker validation
-    if (policy.enforceMakerChecker && transfer.requested_by === approvedBy && approvedBy !== 'SYSTEM_AUTO') {
-      throw new Error('Maker-Checker Violation: Transfer creator cannot approve their own transfer');
-    }
-
-    const nowIso = new Date().toISOString();
-    localMutate({
-      table: 'stock_transfers',
-      operation: 'UPDATE',
-      data: {
-        _local_id: transfer._local_id || transfer.id,
-        status: 'APPROVED',
-        approved_by: approvedBy,
-        approved_at: nowIso,
-      },
-    });
-
-    localMutate({
-      table: 'transfer_events',
-      operation: 'INSERT',
-      data: {
-        id: uuidv4(),
-        transfer_id: transfer.id,
-        organization_id: organizationId,
-        event_type: 'APPROVED',
-        from_status: transfer.status,
-        to_status: 'APPROVED',
-        performed_by: approvedBy,
-        notes: `Transfer approved by ${approvedBy}`,
-      },
-    });
-
-    // Auto-allocate batches upon approval if FEFO is configured
-    if (policy.requireFefoAllocation) {
-      try {
-        TransferAllocationService.allocateTransfer({
-          transferId: transfer.id,
-          organizationId,
-          allocatedBy: approvedBy,
-        });
-      } catch (err: any) {
-        // If insufficient stock, keep in APPROVED status for manual allocation
+      if (transfer.status !== 'REQUESTED' && transfer.status !== 'PENDING_APPROVAL') {
+        throw new AppError(409, `Cannot approve transfer in status: ${transfer.status}`);
       }
-    }
 
-    return this.getTransferById(transfer.id, organizationId)!;
+      const policy = await TransferPolicyService.getPolicy(organizationId);
+
+      // Resolve effective role weight
+      let effectiveRole = (userRole || '').toUpperCase();
+      if (!effectiveRole && approvedBy && approvedBy !== 'SYSTEM_AUTO') {
+        const uoa = await dbQueryOne<any>(
+          `SELECT role FROM user_organization_access
+           WHERE user_id = ? AND organization_id = ? AND is_active = 1 AND _deleted = 0 LIMIT 1`,
+          [approvedBy, organizationId]
+        );
+        if (uoa?.role) {
+          effectiveRole = String(uoa.role).toUpperCase();
+        } else {
+          const usr = await dbQueryOne<any>(
+            `SELECT role FROM users WHERE id = ? AND _deleted = 0 LIMIT 1`,
+            [approvedBy]
+          );
+          if (usr?.role) effectiveRole = String(usr.role).toUpperCase();
+        }
+      }
+
+      if (approvedBy !== 'SYSTEM_AUTO') {
+        const requiredTier = await TransferPolicyService.getRequiredApprovalRole(
+          organizationId,
+          Number(transfer.total_value_paise || 0),
+          transfer.transfer_type
+        );
+        const minTier = requiredTier === 'AUTO' ? 'STORE_MANAGER' : requiredTier;
+        const callerWeight = ROLE_WEIGHT[effectiveRole] ?? 0;
+        const requiredWeight = ROLE_WEIGHT[minTier] ?? 3;
+        if (callerWeight < requiredWeight) {
+          throw new AppError(
+            403,
+            `Insufficient authority (${effectiveRole || 'UNKNOWN'}) to approve transfer; requires ${minTier}`
+          );
+        }
+      }
+
+      // Maker-checker validation
+      if (policy.enforceMakerChecker && transfer.requested_by === approvedBy && approvedBy !== 'SYSTEM_AUTO') {
+        throw new AppError(403, 'Maker-Checker Violation: Transfer creator cannot approve their own transfer');
+      }
+
+      const nowIso = new Date().toISOString();
+      await dbMutate({
+        table: 'stock_transfers',
+        operation: 'UPDATE',
+        data: {
+          _local_id: transfer._local_id || transfer.id,
+          status: 'APPROVED',
+          approved_by: approvedBy,
+          approved_at: nowIso,
+        },
+      });
+
+      await dbMutate({
+        table: 'transfer_events',
+        operation: 'INSERT',
+        data: {
+          id: uuidv4(),
+          transfer_id: transfer.id,
+          organization_id: organizationId,
+          event_type: 'APPROVED',
+          from_status: transfer.status,
+          to_status: 'APPROVED',
+          performed_by: approvedBy,
+          notes: `Transfer approved by ${approvedBy}`,
+        },
+      });
+
+      if (policy.requireFefoAllocation) {
+        try {
+          await TransferAllocationService.allocateTransfer({
+            transferId: transfer.id,
+            organizationId,
+            allocatedBy: approvedBy,
+          });
+        } catch {
+          // If insufficient stock, keep in APPROVED status for manual allocation (SAVEPOINT rolled back automatically)
+        }
+      }
+
+      return (await this.getTransferById(transfer.id, organizationId))!;
+    });
   }
 
   /**
    * Reject a transfer request
    */
-  static rejectTransfer(params: {
+  static async rejectTransfer(params: {
     transferId: string;
     organizationId: string;
     rejectedBy: string;
     rejectionReason: string;
-  }): StockTransfer {
+  }): Promise<StockTransfer> {
     const { transferId, organizationId, rejectedBy, rejectionReason } = params;
 
-    const transfer: any = localDb
-      .prepare(
-        `SELECT * FROM stock_transfers 
-         WHERE (id = ? OR _local_id = ?) AND (organization_id = ?) AND _deleted = 0`
-      )
-      .get(transferId, transferId, organizationId);
+    return await withDbTransaction(async () => {
+      const transfer = await dbQueryOne<any>(
+        `SELECT * FROM stock_transfers
+         WHERE (id = ? OR _local_id = ?) AND organization_id = ? AND _deleted = 0
+         ${isPostgresActive() ? 'FOR UPDATE' : ''}`,
+        [transferId, transferId, organizationId]
+      );
 
-    if (!transfer) throw new Error(`Transfer not found: ${transferId}`);
+      if (!transfer) throw new AppError(404, `Transfer not found: ${transferId}`);
+      if (transfer.status !== 'REQUESTED' && transfer.status !== 'PENDING_APPROVAL') {
+        throw new AppError(409, `Cannot reject transfer in status: ${transfer.status}`);
+      }
 
-    const nowIso = new Date().toISOString();
-    localMutate({
-      table: 'stock_transfers',
-      operation: 'UPDATE',
-      data: {
-        _local_id: transfer._local_id || transfer.id,
-        status: 'REJECTED',
-        rejected_by: rejectedBy,
-        rejected_at: nowIso,
-        rejection_reason: rejectionReason,
-      },
+      const nowIso = new Date().toISOString();
+      await dbMutate({
+        table: 'stock_transfers',
+        operation: 'UPDATE',
+        data: {
+          _local_id: transfer._local_id || transfer.id,
+          status: 'REJECTED',
+          rejected_by: rejectedBy,
+          rejected_at: nowIso,
+          rejection_reason: rejectionReason,
+        },
+      });
+
+      await dbMutate({
+        table: 'transfer_events',
+        operation: 'INSERT',
+        data: {
+          id: uuidv4(),
+          transfer_id: transfer.id,
+          organization_id: organizationId,
+          event_type: 'REJECTED',
+          from_status: transfer.status,
+          to_status: 'REJECTED',
+          performed_by: rejectedBy,
+          notes: `Rejected: ${rejectionReason}`,
+        },
+      });
+
+      return (await this.getTransferById(transfer.id, organizationId))!;
     });
-
-    localMutate({
-      table: 'transfer_events',
-      operation: 'INSERT',
-      data: {
-        id: uuidv4(),
-        transfer_id: transfer.id,
-        organization_id: organizationId,
-        event_type: 'REJECTED',
-        from_status: transfer.status,
-        to_status: 'REJECTED',
-        performed_by: rejectedBy,
-        notes: `Rejected: ${rejectionReason}`,
-      },
-    });
-
-    return this.getTransferById(transfer.id, organizationId)!;
   }
 
   /**
    * Cancel a transfer with stage-aware reservation release
    */
-  static cancelTransfer(params: {
+  static async cancelTransfer(params: {
     transferId: string;
     organizationId: string;
     cancelledBy: string;
     cancellationReason?: string;
-  }): StockTransfer {
+  }): Promise<StockTransfer> {
     const { transferId, organizationId, cancelledBy, cancellationReason } = params;
 
-    const transfer: any = localDb
-      .prepare(
-        `SELECT * FROM stock_transfers 
-         WHERE (id = ? OR _local_id = ?) AND (organization_id = ?) AND _deleted = 0`
-      )
-      .get(transferId, transferId, organizationId);
+    return await withDbTransaction(async () => {
+      const transfer = await dbQueryOne<any>(
+        `SELECT * FROM stock_transfers
+         WHERE (id = ? OR _local_id = ?) AND organization_id = ? AND _deleted = 0
+         ${isPostgresActive() ? 'FOR UPDATE' : ''}`,
+        [transferId, transferId, organizationId]
+      );
 
-    if (!transfer) throw new Error(`Transfer not found: ${transferId}`);
+      if (!transfer) throw new AppError(404, `Transfer not found: ${transferId}`);
 
-    if (transfer.status === 'DISPATCHED' || transfer.status === 'IN_TRANSIT' || transfer.status === 'RECEIVED' || transfer.status === 'CLOSED') {
-      throw new Error(`Cannot directly cancel transfer in ${transfer.status} status. Please use Return to Source transfer workflow.`);
-    }
+      if (
+        transfer.status === 'DISPATCHED' ||
+        transfer.status === 'IN_TRANSIT' ||
+        transfer.status === 'PARTIALLY_RECEIVED' ||
+        transfer.status === 'RECEIVED' ||
+        transfer.status === 'VARIANCE_REVIEW' ||
+        transfer.status === 'CLOSED'
+      ) {
+        throw new AppError(
+          409,
+          `Cannot directly cancel transfer in ${transfer.status} status. Please use Return to Source transfer workflow.`
+        );
+      }
 
-    // Release reservations and batch allocations if allocated or picked
-    TransferAllocationService.releaseTransferAllocations(transfer.id, organizationId);
+      await TransferAllocationService.releaseTransferAllocations(transfer.id, organizationId);
 
-    const nowIso = new Date().toISOString();
-    localMutate({
-      table: 'stock_transfers',
-      operation: 'UPDATE',
-      data: {
-        _local_id: transfer._local_id || transfer.id,
-        status: 'CANCELLED',
-        cancelled_by: cancelledBy,
-        cancelled_at: nowIso,
-        cancellation_reason: cancellationReason || 'Cancelled by user',
-      },
+      const nowIso = new Date().toISOString();
+      await dbMutate({
+        table: 'stock_transfers',
+        operation: 'UPDATE',
+        data: {
+          _local_id: transfer._local_id || transfer.id,
+          status: 'CANCELLED',
+          cancelled_by: cancelledBy,
+          cancelled_at: nowIso,
+          cancellation_reason: cancellationReason || 'Cancelled by user',
+        },
+      });
+
+      await dbMutate({
+        table: 'transfer_events',
+        operation: 'INSERT',
+        data: {
+          id: uuidv4(),
+          transfer_id: transfer.id,
+          organization_id: organizationId,
+          event_type: 'CANCELLED',
+          from_status: transfer.status,
+          to_status: 'CANCELLED',
+          performed_by: cancelledBy,
+          notes: `Cancelled: ${cancellationReason || 'User cancellation'}`,
+        },
+      });
+
+      return (await this.getTransferById(transfer.id, organizationId))!;
     });
-
-    localMutate({
-      table: 'transfer_events',
-      operation: 'INSERT',
-      data: {
-        id: uuidv4(),
-        transfer_id: transfer.id,
-        organization_id: organizationId,
-        event_type: 'CANCELLED',
-        from_status: transfer.status,
-        to_status: 'CANCELLED',
-        performed_by: cancelledBy,
-        notes: `Cancelled: ${cancellationReason || 'User cancellation'}`,
-      },
-    });
-
-    return this.getTransferById(transfer.id, organizationId)!;
   }
 
   /**
    * Create an explicit Return Transfer if destination rejects shipment
    */
-  static createReturnTransfer(params: {
+  static async createReturnTransfer(params: {
     originalTransferId: string;
     organizationId: string;
     reason: string;
     returnedBy: string;
     lines?: Array<{ medicineId: string; batchId: string; quantity: number }>;
-  }): StockTransfer {
+  }): Promise<StockTransfer> {
     const { originalTransferId, organizationId, reason, returnedBy, lines } = params;
 
-    const orig: any = localDb
-      .prepare(
-        `SELECT * FROM stock_transfers WHERE (id = ? OR _local_id = ?) AND (organization_id = ?)`
-      )
-      .get(originalTransferId, originalTransferId, organizationId);
+    const orig = await dbQueryOne<any>(
+      `SELECT * FROM stock_transfers WHERE (id = ? OR _local_id = ?) AND organization_id = ? AND _deleted = 0`,
+      [originalTransferId, originalTransferId, organizationId]
+    );
 
-    if (!orig) throw new Error(`Original transfer not found: ${originalTransferId}`);
+    if (!orig) throw new AppError(404, `Original transfer not found: ${originalTransferId}`);
 
-    // Return flips source and destination
-    return this.createTransfer({
+    const origItems = lines
+      ? lines.map((l) => ({
+          medicineId: l.medicineId,
+          requestedQuantity: l.quantity,
+        }))
+      : (
+          await dbQuery<any>(
+            'SELECT medicine_id, requested_quantity FROM stock_transfer_items WHERE transfer_id = ? AND organization_id = ? AND _deleted = 0',
+            [orig.id, organizationId]
+          )
+        ).map((i: any) => ({
+          medicineId: i.medicine_id,
+          requestedQuantity: Number(i.requested_quantity),
+        }));
+
+    return await this.createTransfer({
       organizationId,
       transferType: 'RETURN_TO_SOURCE',
       sourceLocationType: orig.destination_location_type,
@@ -421,57 +541,30 @@ export class StockTransferService {
       reason: 'MANUAL',
       requestedBy: returnedBy,
       notes: `Return against ${orig.transfer_number}. Reason: ${reason}`,
-      items: lines
-        ? lines.map((l) => ({
-            medicineId: l.medicineId,
-            requestedQuantity: l.quantity,
-          }))
-        : localDb
-            .prepare('SELECT medicine_id, requested_quantity FROM stock_transfer_items WHERE transfer_id = ?')
-            .all(orig.id)
-            .map((i: any) => ({
-              medicineId: i.medicine_id,
-              requestedQuantity: Number(i.requested_quantity),
-            })),
+      items: origItems,
     });
   }
 
   /**
    * Get single transfer by ID with all populated details
    */
-  static getTransferById(id: string, organizationId: string): StockTransfer | null {
-    const row: any = localDb
-      .prepare(
-        `SELECT * FROM stock_transfers 
-         WHERE (id = ? OR _local_id = ?) AND (organization_id = ?) AND _deleted = 0`
-      )
-      .get(id, id, organizationId);
+  static async getTransferById(id: string, organizationId: string): Promise<StockTransfer | null> {
+    const row = await dbQueryOne<any>(
+      `SELECT * FROM stock_transfers
+       WHERE (id = ? OR _local_id = ?) AND organization_id = ? AND _deleted = 0`,
+      [id, id, organizationId]
+    );
 
     if (!row) return null;
 
-    const items: any[] = localDb
-      .prepare('SELECT * FROM stock_transfer_items WHERE transfer_id = ? AND _deleted = 0')
-      .all(row.id);
-
-    const allocations: any[] = localDb
-      .prepare('SELECT * FROM stock_transfer_batch_allocations WHERE transfer_id = ? AND _deleted = 0')
-      .all(row.id);
-
-    const packages: any[] = localDb
-      .prepare('SELECT * FROM transfer_packages WHERE transfer_id = ? AND _deleted = 0')
-      .all(row.id);
-
-    const receipts: any[] = localDb
-      .prepare('SELECT * FROM transfer_receipts WHERE transfer_id = ? AND _deleted = 0')
-      .all(row.id);
-
-    const variances: any[] = localDb
-      .prepare('SELECT * FROM transfer_variances WHERE transfer_id = ? AND _deleted = 0')
-      .all(row.id);
-
-    const events: any[] = localDb
-      .prepare('SELECT * FROM transfer_events WHERE transfer_id = ? ORDER BY created_at ASC')
-      .all(row.id);
+    const [items, allocations, packages, receipts, variances, events] = await Promise.all([
+      dbQuery<any>('SELECT * FROM stock_transfer_items WHERE transfer_id = ? AND _deleted = 0', [row.id]),
+      dbQuery<any>('SELECT * FROM stock_transfer_batch_allocations WHERE transfer_id = ? AND _deleted = 0', [row.id]),
+      dbQuery<any>('SELECT * FROM transfer_packages WHERE transfer_id = ? AND _deleted = 0', [row.id]),
+      dbQuery<any>('SELECT * FROM transfer_receipts WHERE transfer_id = ? AND _deleted = 0', [row.id]),
+      dbQuery<any>('SELECT * FROM transfer_variances WHERE transfer_id = ? AND _deleted = 0', [row.id]),
+      dbQuery<any>('SELECT * FROM transfer_events WHERE transfer_id = ? ORDER BY created_at ASC', [row.id]),
+    ]);
 
     return {
       ...row,
@@ -532,7 +625,7 @@ export class StockTransferService {
   /**
    * List paginated transfers with filters
    */
-  static listTransfers(params: {
+  static async listTransfers(params: {
     organizationId: string;
     status?: string;
     transferType?: string;
@@ -542,7 +635,7 @@ export class StockTransferService {
     search?: string;
     page?: number;
     limit?: number;
-  }): { data: StockTransfer[]; total: number } {
+  }): Promise<{ data: StockTransfer[]; total: number }> {
     const {
       organizationId,
       status,
@@ -555,7 +648,10 @@ export class StockTransferService {
       limit = 50,
     } = params;
 
-    let whereClause = `WHERE (organization_id = ?) AND _deleted = 0`;
+    const safeLimit = Math.min(Math.max(1, Number(limit) || 50), 100);
+    const safePage = Math.max(1, Number(page) || 1);
+
+    let whereClause = `WHERE organization_id = ? AND _deleted = 0`;
     const args: any[] = [organizationId];
 
     if (status) {
@@ -571,12 +667,12 @@ export class StockTransferService {
       args.push(priority);
     }
     if (sourceLocationId) {
-      whereClause += ` AND (source_location_id = ? OR source_location_id = ?)`;
-      args.push(sourceLocationId, sourceLocationId);
+      whereClause += ` AND source_location_id = ?`;
+      args.push(sourceLocationId);
     }
     if (destinationLocationId) {
-      whereClause += ` AND (destination_location_id = ? OR destination_location_id = ?)`;
-      args.push(destinationLocationId, destinationLocationId);
+      whereClause += ` AND destination_location_id = ?`;
+      args.push(destinationLocationId);
     }
     if (search && search.trim()) {
       whereClause += ` AND (transfer_number LIKE ? OR source_name LIKE ? OR destination_name LIKE ?)`;
@@ -584,17 +680,20 @@ export class StockTransferService {
       args.push(term, term, term);
     }
 
-    const countRow: any = localDb
-      .prepare(`SELECT COUNT(*) as total FROM stock_transfers ${whereClause}`)
-      .get(...args);
+    const countRow = await dbQueryOne<any>(
+      `SELECT COUNT(*) as total FROM stock_transfers ${whereClause}`,
+      args
+    );
 
-    const offset = (page - 1) * limit;
-    const rows: any[] = localDb
-      .prepare(`SELECT * FROM stock_transfers ${whereClause} ORDER BY created_at DESC LIMIT ? OFFSET ?`)
-      .all(...args, limit, offset);
+    const offset = (safePage - 1) * safeLimit;
+    const rows = await dbQuery<any>(
+      `SELECT id FROM stock_transfers ${whereClause} ORDER BY created_at DESC LIMIT ? OFFSET ?`,
+      [...args, safeLimit, offset]
+    );
 
+    const data = await Promise.all(rows.map((r) => this.getTransferById(r.id, organizationId)));
     return {
-      data: rows.map((r) => this.getTransferById(r.id, organizationId)!),
+      data: data.filter((t): t is StockTransfer => Boolean(t)),
       total: Number(countRow?.total || 0),
     };
   }

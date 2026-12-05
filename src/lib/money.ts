@@ -331,6 +331,17 @@ export const Money = {
         Money.subtract(discountedGross, billDiscountAmount),
         totalGst,
       );
+    } else if (!params.priceIncludesTax && billDiscountAmount > 0) {
+      const preTaxSubtotal = taxableSubtotal;
+      const ratio =
+        preTaxSubtotal > 0
+          ? Math.max(0, (preTaxSubtotal - billDiscountAmount) / preTaxSubtotal)
+          : 0;
+      taxableSubtotal = Money.subtract(preTaxSubtotal, billDiscountAmount);
+      totalGst = Money.round2(totalGst * ratio);
+      totalCgst = isInterstate ? 0 : Money.round2(totalGst / 2);
+      totalSgst = isInterstate ? 0 : Money.subtract(totalGst, totalCgst);
+      totalIgst = isInterstate ? totalGst : 0;
     }
 
     const totalDiscount = Money.add(lineDiscountTotal, billDiscountAmount);

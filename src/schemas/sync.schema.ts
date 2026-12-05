@@ -4,7 +4,7 @@ import { z } from 'zod';
 
 const syncOperationSchema = z.object({
   op: z.enum(['INSERT', 'UPDATE', 'DELETE']),
-  payload: z.record(z.unknown()),
+  payload: z.record(z.string(), z.unknown()),
   queue_id: z.string().min(1),
 });
 

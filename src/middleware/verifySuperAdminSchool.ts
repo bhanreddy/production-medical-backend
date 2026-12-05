@@ -28,15 +28,15 @@ function getSchoolClients(): { anon: SupabaseClient; admin: SupabaseClient } | n
   return { anon: schoolAnon, admin: schoolAdmin };
 }
 
-/** Same contract as SupabaseBackend verifySuperAdminMiddleware: Bearer = school Supabase JWT; user must be active super_admin or founder. */
+/** Bearer = school Supabase JWT; user must be active super_admin or founder. */
 export const verifySuperAdminSchoolMiddleware = async (req: Request, res: Response, next: NextFunction) => {
   try {
     const authHeader = req.headers.authorization;
-    if (!authHeader) {
-      return res.status(401).json({ error: 'Missing authorization header' });
+    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+      return res.status(401).json({ error: 'Missing or invalid authorization header' });
     }
 
-    const token = authHeader.split(' ')[1];
+    const token = authHeader.slice(7).trim();
     if (!token) {
       return res.status(401).json({ error: 'Malformed authorization header' });
     }
@@ -49,37 +49,70 @@ export const verifySuperAdminSchoolMiddleware = async (req: Request, res: Respon
     }
 
     const { data: { user }, error } = await clients.anon.auth.getUser(token);
-
+    if (error && (error.status === 0 || (error.status || 0) >= 500)) {
+      return res.status(503).json({ error: 'Authentication provider unavailable. Please retry.' });
+    }
     if (error || !user) {
       return res.status(401).json({ error: 'Invalid or expired token' });
     }
 
-    const { data: superAdminRow } = await clients.admin
+    // Lookup cleanly via structured column filters (no raw string interpolation into .or())
+    const { data: saById, error: saIdErr } = await clients.admin
       .from('super_admins')
       .select('id, is_active, email')
-      .or(`id.eq.${user.id},email.ilike.${user.email}`)
-      .limit(1)
+      .eq('id', user.id)
       .maybeSingle();
+    if (saIdErr && saIdErr.code !== 'PGRST116') {
+      return res.status(503).json({ error: 'Verification service temporarily unavailable' });
+    }
 
-    const { data: founderRow } = await clients.admin
+    let superAdminRow = saById;
+    if (!superAdminRow && user.email) {
+      const { data: saByEmail, error: saEmailErr } = await clients.admin
+        .from('super_admins')
+        .select('id, is_active, email')
+        .ilike('email', user.email)
+        .maybeSingle();
+      if (saEmailErr && saEmailErr.code !== 'PGRST116') {
+        return res.status(503).json({ error: 'Verification service temporarily unavailable' });
+      }
+      superAdminRow = saByEmail;
+    }
+
+    const { data: fById, error: fIdErr } = await clients.admin
       .from('founders')
       .select('id, user_id, is_active, email')
-      .or(`user_id.eq.${user.id},email.ilike.${user.email}`)
-      .limit(1)
+      .eq('user_id', user.id)
       .maybeSingle();
+    if (fIdErr && fIdErr.code !== 'PGRST116') {
+      return res.status(503).json({ error: 'Verification service temporarily unavailable' });
+    }
 
-    const isSuperAdminOK = superAdminRow && superAdminRow.is_active === true;
-    const isFounderOK = founderRow && founderRow.is_active === true;
+    let founderRow = fById;
+    if (!founderRow && user.email) {
+      const { data: fByEmail, error: fEmailErr } = await clients.admin
+        .from('founders')
+        .select('id, user_id, is_active, email')
+        .ilike('email', user.email)
+        .maybeSingle();
+      if (fEmailErr && fEmailErr.code !== 'PGRST116') {
+        return res.status(503).json({ error: 'Verification service temporarily unavailable' });
+      }
+      founderRow = fByEmail;
+    }
+
+    const isSuperAdminOK = Boolean(superAdminRow && superAdminRow.is_active === true);
+    const isFounderOK = Boolean(founderRow && founderRow.is_active === true);
 
     if (!isSuperAdminOK && !isFounderOK) {
       return res.status(403).json({ error: 'Access denied. Account is deactivated or not found.' });
     }
 
-    const activeRow = superAdminRow || founderRow;
-    req.superAdmin = { id: user.id, email: activeRow!.email };
+    const activeRow = isSuperAdminOK ? superAdminRow : founderRow;
+    req.superAdmin = { id: user.id, email: activeRow!.email || user.email || '' };
     next();
   } catch (err) {
-    console.error('Super Admin Verification Error:', err);
-    return res.status(500).json({ error: 'Internal server error' });
+    console.error('[verifySuperAdminSchool] verification error:', err instanceof Error ? err.message : err);
+    return res.status(503).json({ error: 'Authentication verification temporarily unavailable' });
   }
 };

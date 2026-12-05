@@ -1,4 +1,5 @@
-import { localDb } from '../local-db';
+import { dbQuery } from '../lib/repo';
+import { businessDate } from '../lib/businessDate';
 
 export interface POSSearchResult {
   id: string;
@@ -39,13 +40,15 @@ export interface POSSearchResult {
     mrp: number;
     rack_id?: string | null;
   }>;
-  match_rank: number; // 1 = exact barcode, 2 = exact name, 3 = prefix, 4 = brand, 5 = generic, 6 = partial, 7 = typo
+  match_rank: number;
+}
+
+function normalizeDateStr(value: Date | string): string {
+  if (value instanceof Date) return value.toISOString().split('T')[0];
+  return String(value || '').slice(0, 10);
 }
 
 export class POSSearchService {
-  /**
-   * Fast Normalized Levenshtein distance for typo tolerance
-   */
   private static levenshtein(a: string, b: string): number {
     const s1 = a.toLowerCase();
     const s2 = b.toLowerCase();
@@ -53,40 +56,70 @@ export class POSSearchService {
     const n = s2.length;
     if (Math.abs(m - n) > 3) return 99;
 
-    // Two rows keep memory linear even for longer product names.
     let previous = Array.from({ length: n + 1 }, (_, i) => i);
     let current = new Array<number>(n + 1);
     for (let i = 1; i <= m; i++) {
       current[0] = i;
       for (let j = 1; j <= n; j++) {
-        current[j] = Math.min(previous[j] + 1, current[j - 1] + 1,
-          previous[j - 1] + (s1[i - 1] === s2[j - 1] ? 0 : 1));
+        current[j] = Math.min(
+          previous[j] + 1,
+          current[j - 1] + 1,
+          previous[j - 1] + (s1[i - 1] === s2[j - 1] ? 0 : 1),
+        );
       }
       [previous, current] = [current, previous];
     }
     return previous[n];
   }
 
-  /** Fetch stock once for a candidate set, supporting cloud and local IDs. */
-  private static loadBatches(medicines: any[], storeId: string, today: string): Map<string, any[]> {
-    const ids = [...new Set(medicines.flatMap(med => [med.id, med._local_id]).filter(Boolean))];
+  private static async loadBatches(
+    medicines: any[],
+    organizationId: string,
+    storeId: string,
+    today: string,
+  ): Promise<Map<string, any[]>> {
+    const ids = [...new Set(medicines.flatMap((med) => [med.id, med._local_id]).filter(Boolean))];
     const grouped = new Map<string, any[]>();
     if (ids.length === 0) return grouped;
-    const batches: any[] = localDb.prepare(
-      `SELECT id, _local_id, medicine_id, batch_number, expiry_date,
-              quantity_remaining, purchase_price, mrp
-       FROM medicine_batches
-       WHERE medicine_id IN (${ids.map(() => '?').join(',')})
-         AND (store_id = ? OR store_id IS NULL)
-         AND quantity_remaining > 0
-         AND (is_disposed = 0 OR is_disposed IS NULL)
-         AND expiry_date >= ? AND _deleted = 0
-       ORDER BY expiry_date ASC, _local_id ASC`
-    ).all(...ids, storeId, today);
+
+    const batches = await dbQuery<any>(
+      `SELECT mb.id, mb._local_id, mb.medicine_id, mb.batch_number, mb.expiry_date,
+              mb.quantity_remaining, mb.purchase_price, mb.mrp,
+              ip.id AS pos_id, ip.quantity_available AS pos_available
+       FROM medicine_batches mb
+       LEFT JOIN inventory_positions ip
+         ON ip.batch_id = mb.id
+        AND ip.organization_id = ?
+        AND ip.location_type = 'STORE'
+        AND ip.store_id = ?
+        AND ip._deleted = 0
+       WHERE mb.medicine_id IN (${ids.map(() => '?').join(',')})
+         AND (
+           mb.organization_id = ?
+           OR (mb.organization_id IS NULL AND mb.clinic_id IN (SELECT clinic_id FROM stores WHERE organization_id = ? AND _deleted = 0))
+         )
+         AND (mb.store_id = ? OR mb.store_id IS NULL)
+         AND mb.quantity_remaining > 0
+         AND (mb.is_disposed = 0 OR mb.is_disposed IS NULL)
+         AND mb.expiry_date >= ?
+         AND mb._deleted = 0
+       ORDER BY mb.expiry_date ASC, mb._local_id ASC`,
+      [organizationId, storeId, ...ids, organizationId, organizationId, storeId, today],
+    );
+
     for (const batch of batches) {
+      const legacyQty = Number(batch.quantity_remaining || 0);
+      const sellable = batch.pos_id != null ? Math.max(0, Math.min(legacyQty, Number(batch.pos_available ?? 0))) : legacyQty;
+      if (sellable <= 0) continue;
+
+      const hydrated = {
+        ...batch,
+        expiry_date: normalizeDateStr(batch.expiry_date),
+        quantity_remaining: sellable,
+      };
       const group = grouped.get(batch.medicine_id);
-      if (group) group.push(batch);
-      else grouped.set(batch.medicine_id, [batch]);
+      if (group) group.push(hydrated);
+      else grouped.set(batch.medicine_id, [hydrated]);
     }
     return grouped;
   }
@@ -94,20 +127,23 @@ export class POSSearchService {
   private static batchesFor(med: any, grouped: Map<string, any[]>): any[] {
     const batches = [...(grouped.get(med.id) || [])];
     if (med._local_id && med._local_id !== med.id) batches.push(...(grouped.get(med._local_id) || []));
-    return batches.sort((a, b) => a.expiry_date.localeCompare(b.expiry_date) ||
-      String(a._local_id).localeCompare(String(b._local_id)));
+    return batches.sort(
+      (a, b) =>
+        normalizeDateStr(a.expiry_date).localeCompare(normalizeDateStr(b.expiry_date)) ||
+        String(a._local_id || a.id).localeCompare(String(b._local_id || b.id)),
+    );
   }
 
   /**
-   * Main unified search method
+   * Main unified search method (barcode + text + typo tolerance + generic substitutes).
    */
-  static search(params: {
+  static async search(params: {
     query?: string;
     barcode?: string;
     organizationId: string;
     storeId: string;
     limit?: number;
-  }): { results: POSSearchResult[]; substitutes: POSSearchResult[] } {
+  }): Promise<{ results: POSSearchResult[]; substitutes: POSSearchResult[] }> {
     const { query = '', barcode = '', organizationId, storeId } = params;
     const limit = Math.max(1, Math.min(Math.trunc(params.limit || 25), 100));
     const cleanQ = query.trim().toLowerCase();
@@ -118,21 +154,20 @@ export class POSSearchService {
     }
 
     const matchedMedicines = new Map<string, { med: any; rank: number; matchedBarcode?: any }>();
+    const medOrgClause = `(m.organization_id = ? OR (m.organization_id IS NULL AND m.clinic_id IN (SELECT clinic_id FROM stores WHERE organization_id = ? AND _deleted = 0)))`;
 
     // ── 1. EXACT BARCODE LOOKUP ─────────────────────────────────────────────
     if (cleanBarcode) {
-      // Check product_barcodes table
-      const barcodeRows: any[] = localDb
-        .prepare(
-          `SELECT m.*, pb.barcode as matched_barcode_value, pb.barcode_type,
-                  pb.unit_type, pb.conversion_factor as barcode_conversion
-           FROM product_barcodes pb
-           JOIN medicines m ON pb.medicine_id = m.id OR pb.medicine_id = m._local_id
-           WHERE pb.barcode = ? AND (pb.organization_id = ?) AND pb._deleted = 0
-             AND (m.organization_id = ?)
-             AND m.is_active = 1 AND m._deleted = 0`
-        )
-        .all(cleanBarcode, organizationId, organizationId);
+      const barcodeRows = await dbQuery<any>(
+        `SELECT m.*, pb.barcode AS matched_barcode_value, pb.barcode_type,
+                pb.unit_type, pb.conversion_factor AS barcode_conversion
+         FROM product_barcodes pb
+         JOIN medicines m ON pb.medicine_id = m.id
+         WHERE pb.barcode = ? AND pb.organization_id = ? AND pb._deleted = 0
+           AND ${medOrgClause}
+           AND m.is_active = 1 AND m._deleted = 0`,
+        [cleanBarcode, organizationId, organizationId, organizationId],
+      );
 
       for (const row of barcodeRows) {
         matchedMedicines.set(row.id || row._local_id, {
@@ -147,13 +182,11 @@ export class POSSearchService {
         });
       }
 
-      // Check primary_barcode on medicines table
-      const primaryBarcodeRows: any[] = localDb
-        .prepare(
-          `SELECT * FROM medicines 
-           WHERE primary_barcode = ? AND (organization_id = ?) AND is_active = 1 AND _deleted = 0`
-        )
-        .all(cleanBarcode, organizationId);
+      const primaryBarcodeRows = await dbQuery<any>(
+        `SELECT m.* FROM medicines m
+         WHERE m.primary_barcode = ? AND ${medOrgClause} AND m.is_active = 1 AND m._deleted = 0`,
+        [cleanBarcode, organizationId, organizationId],
+      );
 
       for (const row of primaryBarcodeRows) {
         if (!matchedMedicines.has(row.id || row._local_id)) {
@@ -173,30 +206,28 @@ export class POSSearchService {
 
     // ── 2. TEXT & CODE SEARCH ───────────────────────────────────────────────
     if (cleanQ) {
-      // 2a. Direct SQL Matches (Name, Generic, Brand, Category, HSN)
-      const sqlRows: any[] = localDb
-        .prepare(
-          `SELECT * FROM medicines 
-           WHERE (organization_id = ?)
-             AND is_active = 1 
-             AND _deleted = 0
-             AND (
-               LOWER(name) LIKE ? OR
-               LOWER(brand_name) LIKE ? OR
-               LOWER(generic_name) LIKE ? OR
-               LOWER(composition) LIKE ? OR
-               LOWER(manufacturer) LIKE ? OR
-               hsn_code LIKE ?
-             )
-           ORDER BY CASE
-             WHEN LOWER(name) = ? THEN 2
-             WHEN LOWER(name) LIKE ? THEN 3
-             WHEN LOWER(brand_name) LIKE ? THEN 4
-             WHEN LOWER(generic_name) LIKE ? THEN 5
-             ELSE 6 END, name COLLATE NOCASE, _local_id
-           LIMIT 100`
-        )
-        .all(
+      const sqlRows = await dbQuery<any>(
+        `SELECT m.* FROM medicines m
+         WHERE ${medOrgClause}
+           AND m.is_active = 1
+           AND m._deleted = 0
+           AND (
+             LOWER(m.name) LIKE ? OR
+             LOWER(COALESCE(m.brand_name, '')) LIKE ? OR
+             LOWER(COALESCE(m.generic_name, '')) LIKE ? OR
+             LOWER(COALESCE(m.composition, '')) LIKE ? OR
+             LOWER(COALESCE(m.manufacturer, '')) LIKE ? OR
+             COALESCE(m.hsn_code, '') LIKE ?
+           )
+         ORDER BY CASE
+           WHEN LOWER(m.name) = ? THEN 2
+           WHEN LOWER(m.name) LIKE ? THEN 3
+           WHEN LOWER(COALESCE(m.brand_name, '')) LIKE ? THEN 4
+           WHEN LOWER(COALESCE(m.generic_name, '')) LIKE ? THEN 5
+           ELSE 6 END, LOWER(m.name), m._local_id
+         LIMIT 100`,
+        [
+          organizationId,
           organizationId,
           `%${cleanQ}%`,
           `%${cleanQ}%`,
@@ -204,8 +235,12 @@ export class POSSearchService {
           `%${cleanQ}%`,
           `%${cleanQ}%`,
           `%${cleanQ}%`,
-          cleanQ, `${cleanQ}%`, `${cleanQ}%`, `%${cleanQ}%`
-        );
+          cleanQ,
+          `${cleanQ}%`,
+          `${cleanQ}%`,
+          `%${cleanQ}%`,
+        ],
+      );
 
       for (const row of sqlRows) {
         const id = row.id || row._local_id;
@@ -224,16 +259,13 @@ export class POSSearchService {
         }
       }
 
-      // 2b. Typo-Tolerant Search (if few exact matches found)
       if (matchedMedicines.size < 5 && cleanQ.length >= 4) {
-        const candidatePool: any[] = localDb
-          .prepare(
-            `SELECT * FROM medicines 
-             WHERE (organization_id = ?)
-               AND is_active = 1 AND _deleted = 0
-             LIMIT 300`
-          )
-          .all(organizationId);
+        const candidatePool = await dbQuery<any>(
+          `SELECT m.* FROM medicines m
+           WHERE ${medOrgClause} AND m.is_active = 1 AND m._deleted = 0
+           LIMIT 300`,
+          [organizationId, organizationId],
+        );
 
         for (const row of candidatePool) {
           const id = row.id || row._local_id;
@@ -241,12 +273,11 @@ export class POSSearchService {
 
           const nameWords = (row.name || '').toLowerCase().split(/[\s,/-]+/);
           const genericWords = (row.generic_name || '').toLowerCase().split(/[\s,/-]+/);
-          const allWords = [...nameWords, ...genericWords].filter(w => w.length >= 3);
+          const allWords = [...nameWords, ...genericWords].filter((w) => w.length >= 3);
 
           let isTypoMatch = false;
           for (const word of allWords) {
-            const dist = this.levenshtein(cleanQ, word);
-            if (dist <= 2) {
+            if (this.levenshtein(cleanQ, word) <= 2) {
               isTypoMatch = true;
               break;
             }
@@ -261,16 +292,19 @@ export class POSSearchService {
 
     // ── 3. ATTACH BATCHES, POSITIONS & NEAREST EXPIRY ─────────────────────────
     const results: POSSearchResult[] = [];
-    const todayStr = new Date().toISOString().split('T')[0];
-    const batchGroups = this.loadBatches([...matchedMedicines.values()].map(entry => entry.med), storeId, todayStr);
+    const todayStr = businessDate(new Date(), 'Asia/Kolkata');
+    const batchGroups = await this.loadBatches(
+      [...matchedMedicines.values()].map((entry) => entry.med),
+      organizationId,
+      storeId,
+      todayStr,
+    );
 
     for (const { med, rank, matchedBarcode } of matchedMedicines.values()) {
       const batches = this.batchesFor(med, batchGroups);
-
       const totalStock = batches.reduce((sum, b) => sum + Number(b.quantity_remaining || 0), 0);
       const nearestExpiry = batches.length > 0 ? batches[0].expiry_date : null;
       const defaultMrp = batches.length > 0 ? Number(batches[0].mrp || 0) : Number(med.mrp || 0);
-      const defaultPrice = defaultMrp;
 
       results.push({
         id: med.id || med._local_id,
@@ -293,11 +327,11 @@ export class POSSearchService {
         sale_unit: med.sale_unit || med.unit || 'strip',
         conversion_factor: Number(med.conversion_factor ?? 1.0),
         mrp: defaultMrp,
-        selling_price: defaultPrice,
+        selling_price: defaultMrp,
         total_available_stock: totalStock,
         nearest_expiry: nearestExpiry,
         matched_barcode: matchedBarcode || null,
-        batches: batches.map(b => ({
+        batches: batches.map((b) => ({
           id: b.id || b._local_id,
           batch_number: b.batch_number,
           expiry_date: b.expiry_date,
@@ -310,7 +344,6 @@ export class POSSearchService {
       });
     }
 
-    // Sort results by match_rank ASC, then total_available_stock DESC
     results.sort((a, b) => {
       if (a.match_rank !== b.match_rank) return a.match_rank - b.match_rank;
       return b.total_available_stock - a.total_available_stock || a.name.localeCompare(b.name) || a.id.localeCompare(b.id);
@@ -320,29 +353,34 @@ export class POSSearchService {
 
     // ── 4. FIND GENERIC SUBSTITUTES ──────────────────────────────────────────
     const substitutes: POSSearchResult[] = [];
-    const genericNames = finalResults.map(r => r.generic_name).filter(Boolean) as string[];
+    const genericNames = finalResults.map((r) => r.generic_name).filter(Boolean) as string[];
 
     if (genericNames.length > 0) {
       const topGeneric = genericNames[0];
-      const resultIds = new Set(finalResults.map(r => r.id));
+      const resultIds = new Set(finalResults.map((r) => r.id));
+      const excludedIds = [...new Set(finalResults.flatMap((r) => [r.id, r._local_id]).filter(Boolean))];
+      const excludePlaceholders = excludedIds.map(() => '?').join(',');
+      const excludeClause = excludedIds.length > 0
+        ? `AND (m.id IS NULL OR m.id NOT IN (${excludePlaceholders}))
+           AND (m._local_id IS NULL OR m._local_id NOT IN (${excludePlaceholders}))`
+        : '';
 
-      const subRows: any[] = localDb
-        .prepare(
-          `SELECT * FROM medicines 
-           WHERE LOWER(generic_name) = LOWER(?) 
-             AND (organization_id = ?)
-             AND id NOT IN (${finalResults.map(() => '?').join(',')}) 
-             AND is_active = 1 
-             AND _deleted = 0
-           LIMIT 15`
-        )
-        .all(topGeneric, organizationId, ...finalResults.map(r => r.id));
+      const subRows = await dbQuery<any>(
+        `SELECT m.* FROM medicines m
+         WHERE LOWER(m.generic_name) = LOWER(?)
+           AND ${medOrgClause}
+           ${excludeClause}
+           AND m.is_active = 1
+           AND m._deleted = 0
+         LIMIT 15`,
+        [topGeneric, organizationId, organizationId, ...(excludedIds.length > 0 ? [...excludedIds, ...excludedIds] : [])],
+      );
 
-      const substituteBatches = this.loadBatches(subRows, storeId, todayStr);
-      for (const row of subRows) {
-        if (resultIds.has(row.id || row._local_id)) continue;
+      const filteredSubRows = subRows.filter((row) => !resultIds.has(row.id || row._local_id)).slice(0, 15);
+      const substituteBatches = await this.loadBatches(filteredSubRows, organizationId, storeId, todayStr);
+
+      for (const row of filteredSubRows) {
         const batches = this.batchesFor(row, substituteBatches);
-
         const totalStock = batches.reduce((sum, b) => sum + Number(b.quantity_remaining || 0), 0);
         substitutes.push({
           id: row.id || row._local_id,
@@ -368,7 +406,7 @@ export class POSSearchService {
           selling_price: batches.length > 0 ? Number(batches[0].mrp) : 0,
           total_available_stock: totalStock,
           nearest_expiry: batches.length > 0 ? batches[0].expiry_date : null,
-          batches: batches.map(b => ({
+          batches: batches.map((b) => ({
             id: b.id || b._local_id,
             batch_number: b.batch_number,
             expiry_date: b.expiry_date,

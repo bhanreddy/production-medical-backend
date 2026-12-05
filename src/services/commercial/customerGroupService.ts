@@ -1,6 +1,6 @@
-import { localDb } from '../../local-db';
-import { localMutate } from '../../lib/localMutate';
 import { v4 as uuidv4 } from 'uuid';
+import { AppError } from '../../lib/appError';
+import { dbMutate, dbQuery, dbQueryOne } from '../../lib/repo';
 import {
   CustomerGroup,
   CustomerGroupMember,
@@ -8,27 +8,24 @@ import {
 } from '../../domain/commercialTypes';
 
 export class CustomerGroupService {
-  /**
-   * Lists customer groups for an organization
-   */
-  static listGroups(organizationId: string): CustomerGroup[] {
-    return localDb
-      .prepare(
-        `SELECT cg.*, 
-          (SELECT COUNT(*) FROM customer_group_members WHERE customer_group_id = cg.id OR customer_group_id = cg._local_id) as member_count
-         FROM customer_groups cg
-         WHERE (cg.organization_id = ?) AND cg._deleted = 0
-         ORDER BY cg.priority DESC, cg.name ASC`
-      )
-      .all(organizationId) as CustomerGroup[];
+  static async listGroups(organizationId: string): Promise<CustomerGroup[]> {
+    return (await dbQuery<CustomerGroup>(
+      `SELECT cg.*,
+        (SELECT COUNT(*) FROM customer_group_members cgm
+         WHERE (cgm.customer_group_id = cg.id OR cgm.customer_group_id = cg._local_id) AND cgm._deleted = 0) AS member_count
+       FROM customer_groups cg
+       WHERE cg.organization_id = ? AND cg._deleted = 0
+       ORDER BY cg.priority DESC, cg.name ASC`,
+      [organizationId],
+    )) as CustomerGroup[];
   }
 
-  /**
-   * Creates a customer group
-   */
-  static createGroup(data: Partial<CustomerGroup>): CustomerGroup {
+  static async createGroup(data: Partial<CustomerGroup>): Promise<CustomerGroup> {
+    if (!data.organization_id) {
+      throw new AppError(400, 'organization_id is required', 'ORG_REQUIRED');
+    }
     const id = data.id || uuidv4();
-    const group = localMutate({
+    const group = await dbMutate({
       table: 'customer_groups',
       operation: 'INSERT',
       data: {
@@ -48,18 +45,37 @@ export class CustomerGroupService {
   }
 
   /**
-   * Assigns a customer to a group
+   * Assigns a customer to a group after verifying both belong to organizationId.
    */
-  static assignCustomer(params: {
+  static async assignCustomer(params: {
     organizationId: string;
     customerGroupId: string;
     customerId: string;
     startAt?: string;
     endAt?: string;
     assignedBy?: string;
-  }): CustomerGroupMember {
+  }): Promise<CustomerGroupMember> {
+    const groupRow = await dbQueryOne(
+      'SELECT id FROM customer_groups WHERE (id = ? OR _local_id = ?) AND organization_id = ? AND _deleted = 0 LIMIT 1',
+      [params.customerGroupId, params.customerGroupId, params.organizationId],
+    );
+    if (!groupRow) {
+      throw new AppError(404, 'Customer group not found in organization', 'CUSTOMER_GROUP_NOT_FOUND');
+    }
+
+    const custRow = await dbQueryOne(
+      `SELECT id FROM customers
+       WHERE (id = ? OR _local_id = ?) AND _deleted = 0
+         AND (organization_id = ? OR clinic_id IN (SELECT clinic_id FROM stores WHERE organization_id = ? AND _deleted = 0))
+       LIMIT 1`,
+      [params.customerId, params.customerId, params.organizationId, params.organizationId],
+    );
+    if (!custRow) {
+      throw new AppError(404, 'Customer not found in organization', 'CUSTOMER_NOT_FOUND');
+    }
+
     const id = uuidv4();
-    const member = localMutate({
+    const member = await dbMutate({
       table: 'customer_group_members',
       operation: 'INSERT',
       data: {
@@ -77,34 +93,32 @@ export class CustomerGroupService {
     return member as CustomerGroupMember;
   }
 
-  /**
-   * Resolves the primary active group for a customer based on highest priority
-   */
-  static resolveCustomerGroup(customerId: string, organizationId: string): CustomerGroup | null {
+  static async resolveCustomerGroup(customerId: string, organizationId: string): Promise<CustomerGroup | null> {
     const nowIso = new Date().toISOString();
-    const group: any = localDb
-      .prepare(
-        `SELECT cg.*
-         FROM customer_groups cg
-         JOIN customer_group_members cgm ON (cgm.customer_group_id = cg.id OR cgm.customer_group_id = cg._local_id)
-         WHERE (cgm.customer_id = ? OR cgm.customer_id = ?)
-           AND (cg.organization_id = ?)
-           AND cg.is_active = 1 AND cg._deleted = 0
-           AND cgm.status = 'ACTIVE' AND cgm._deleted = 0
-           AND (cgm.start_at IS NULL OR cgm.start_at <= ?)
-           AND (cgm.end_at IS NULL OR cgm.end_at >= ?)
-         ORDER BY cg.priority DESC
-         LIMIT 1`
-      )
-      .get(customerId, customerId, organizationId, nowIso, nowIso);
+    const group = await dbQueryOne<CustomerGroup>(
+      `SELECT cg.*
+       FROM customer_groups cg
+       JOIN customer_group_members cgm
+         ON (cgm.customer_group_id = cg.id OR cgm.customer_group_id = cg._local_id)
+       WHERE cgm.customer_id = ?
+         AND cg.organization_id = ?
+         AND cgm.organization_id = ?
+         AND cg.is_active = 1 AND cg._deleted = 0
+         AND cgm.status = 'ACTIVE' AND cgm._deleted = 0
+         AND (cgm.start_at IS NULL OR cgm.start_at <= ?)
+         AND (cgm.end_at IS NULL OR cgm.end_at >= ?)
+       ORDER BY cg.priority DESC
+       LIMIT 1`,
+      [customerId, organizationId, organizationId, nowIso, nowIso],
+    );
 
     return group || null;
   }
 
   /**
-   * Creates or updates a customer membership tier
+   * Creates or updates a customer membership tier strictly within organizationId.
    */
-  static setMembership(params: {
+  static async setMembership(params: {
     organizationId: string;
     customerId: string;
     membershipType?: string;
@@ -113,18 +127,31 @@ export class CustomerGroupService {
     membershipNumber?: string;
     startAt?: string;
     endAt?: string;
-  }): CustomerMembership {
-    const id = uuidv4();
-    const existing: any = localDb
-      .prepare('SELECT * FROM customer_memberships WHERE customer_id = ? AND _deleted = 0')
-      .get(params.customerId);
+  }): Promise<CustomerMembership> {
+    const custRow = await dbQueryOne(
+      `SELECT id FROM customers
+       WHERE (id = ? OR _local_id = ?) AND _deleted = 0
+         AND (organization_id = ? OR clinic_id IN (SELECT clinic_id FROM stores WHERE organization_id = ? AND _deleted = 0))
+       LIMIT 1`,
+      [params.customerId, params.customerId, params.organizationId, params.organizationId],
+    );
+    if (!custRow) {
+      throw new AppError(404, 'Customer not found in organization', 'CUSTOMER_NOT_FOUND');
+    }
+
+    const existing = await dbQueryOne<any>(
+      'SELECT * FROM customer_memberships WHERE customer_id = ? AND organization_id = ? AND _deleted = 0 LIMIT 1',
+      [params.customerId, params.organizationId],
+    );
 
     if (existing) {
-      const updated = localMutate({
+      const updated = await dbMutate({
         table: 'customer_memberships',
         operation: 'UPDATE',
+        whereScope: { organization_id: params.organizationId },
         data: {
-          _local_id: existing._local_id,
+          _local_id: existing._local_id || existing.id,
+          id: existing.id,
           membership_type: params.membershipType || existing.membership_type,
           tier: params.tier || existing.tier,
           loyalty_multiplier: params.loyaltyMultiplier ?? existing.loyalty_multiplier,
@@ -137,7 +164,8 @@ export class CustomerGroupService {
       return updated as CustomerMembership;
     }
 
-    const created = localMutate({
+    const id = uuidv4();
+    const created = await dbMutate({
       table: 'customer_memberships',
       operation: 'INSERT',
       data: {
@@ -157,22 +185,18 @@ export class CustomerGroupService {
     return created as CustomerMembership;
   }
 
-  /**
-   * Retrieves active membership for a customer
-   */
-  static getActiveMembership(customerId: string, organizationId: string): CustomerMembership | null {
+  static async getActiveMembership(customerId: string, organizationId: string): Promise<CustomerMembership | null> {
     const nowIso = new Date().toISOString();
-    const mem: any = localDb
-      .prepare(
-        `SELECT * FROM customer_memberships
-         WHERE (customer_id = ? OR customer_id = ?)
-           AND (organization_id = ?)
-           AND status = 'ACTIVE' AND _deleted = 0
-           AND (start_at IS NULL OR start_at <= ?)
-           AND (end_at IS NULL OR end_at >= ?)
-         LIMIT 1`
-      )
-      .get(customerId, customerId, organizationId, nowIso, nowIso);
+    const mem = await dbQueryOne<CustomerMembership>(
+      `SELECT * FROM customer_memberships
+       WHERE customer_id = ?
+         AND organization_id = ?
+         AND status = 'ACTIVE' AND _deleted = 0
+         AND (start_at IS NULL OR start_at <= ?)
+         AND (end_at IS NULL OR end_at >= ?)
+       LIMIT 1`,
+      [customerId, organizationId, nowIso, nowIso],
+    );
 
     return mem || null;
   }

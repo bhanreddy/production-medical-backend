@@ -1,5 +1,5 @@
 // expiryRedistributionEngine.ts — Near-Expiry Stock Redistribution & Velocity-Matching Engine
-import { localDb } from '../../local-db';
+import { dbQuery } from '../../lib/repo';
 import { ExpiryRedistributionPlan } from '../../domain/transferTypes';
 
 export class ExpiryRedistributionEngine {
@@ -7,11 +7,11 @@ export class ExpiryRedistributionEngine {
    * Identify near-expiry batches in slow-moving stores and recommend
    * redistribution to fast-moving stores that can consume before expiry
    */
-  static evaluateExpiryRedistribution(params: {
+  static async evaluateExpiryRedistribution(params: {
     organizationId: string;
     nearExpiryDaysThreshold?: number;
     minDailyDemandRatio?: number;
-  }): ExpiryRedistributionPlan[] {
+  }): Promise<ExpiryRedistributionPlan[]> {
     const {
       organizationId,
       nearExpiryDaysThreshold = 90,
@@ -20,22 +20,45 @@ export class ExpiryRedistributionEngine {
 
     const today = new Date();
     const todayStr = today.toISOString().split('T')[0];
+    const sinceIso = new Date(today.getTime() - 30 * 86400000).toISOString();
 
-    // Find all unexpired batches within expiry threshold
-    const batches: any[] = localDb
-      .prepare(
+    const [batches, candidateStores, salesRows] = await Promise.all([
+      dbQuery<any>(
         `SELECT mb.id as batch_id, mb._local_id, mb.batch_number, mb.expiry_date, mb.medicine_id,
                 m.name as medicine_name, ip.store_id, ip.quantity_available, s.name as store_name, s.display_name
          FROM medicine_batches mb
          JOIN medicines m ON m.id = mb.medicine_id OR m._local_id = mb.medicine_id
          JOIN inventory_positions ip ON (ip.batch_id = mb.id OR ip.batch_id = mb._local_id) AND ip.location_type = 'STORE'
          JOIN stores s ON s.id = ip.store_id OR s._local_id = ip.store_id
-         WHERE (mb.organization_id = ?)
+         WHERE ip.organization_id = ?
+           AND (mb.organization_id = ? OR mb.organization_id IS NULL)
            AND mb.expiry_date > ?
            AND ip.quantity_available > 0
-           AND mb._deleted = 0`
-      )
-      .all(organizationId, todayStr);
+           AND mb._deleted = 0
+           AND ip._deleted = 0`,
+        [organizationId, organizationId, todayStr]
+      ),
+      dbQuery<any>(
+        `SELECT s.id, s.name, s.display_name
+         FROM stores s
+         WHERE s.organization_id = ? AND s._deleted = 0`,
+        [organizationId]
+      ),
+      dbQuery<{ store_id: string; medicine_id: string; sold: number }>(
+        `SELECT s.store_id, si.medicine_id, COALESCE(SUM(si.quantity), 0) AS sold
+         FROM sale_items si
+         JOIN sales s ON s.id = si.sale_id OR s._local_id = si.sale_id
+         WHERE s.organization_id = ? AND s.store_id IS NOT NULL AND s.created_at >= ?
+           AND (s.is_return = 0 OR s.is_return IS NULL) AND s._deleted = 0 AND si._deleted = 0
+         GROUP BY s.store_id, si.medicine_id`,
+        [organizationId, sinceIso]
+      ),
+    ]);
+
+    const salesMap = new Map<string, number>();
+    for (const s of salesRows) {
+      salesMap.set(`${s.store_id}:${s.medicine_id}`, Number(s.sold || 0));
+    }
 
     const plans: ExpiryRedistributionPlan[] = [];
 
@@ -47,50 +70,22 @@ export class ExpiryRedistributionEngine {
 
       const sourceQty = Number(batch.quantity_available);
 
-      // Compute source store 30-day daily demand
-      const srcSalesRow: any = localDb
-        .prepare(
-          `SELECT COALESCE(SUM(quantity), 0) as sold 
-           FROM sale_items si JOIN sales s ON s.id = si.sale_id
-           WHERE (s.store_id = ? OR s.store_id = ?) AND (si.medicine_id = ? OR si.medicine_id = ?)
-             AND s.created_at >= datetime('now', '-30 days')`
-        )
-        .get(batch.store_id, batch.store_id, batch.medicine_id, batch.medicine_id);
-
-      const srcSold = Number(srcSalesRow?.sold || 0);
+      const srcSold = salesMap.get(`${batch.store_id}:${batch.medicine_id}`) || 0;
       const srcDailyDemand = Math.max(0.01, srcSold / 30);
       const srcProjectedConsumption = Math.floor(srcDailyDemand * daysUntilExpiry);
       const atRiskQty = Math.max(0, sourceQty - srcProjectedConsumption);
 
-      if (atRiskQty <= 0) continue; // Source store will naturally sell through
-
-      // Discover other stores with high sales velocity for this SKU
-      const candidateStores: any[] = localDb
-        .prepare(
-          `SELECT s.id, s.name, s.display_name
-           FROM stores s
-           WHERE (s.organization_id = ?)
-             AND s.id != ? AND s._deleted = 0`
-        )
-        .all(organizationId, batch.store_id);
+      if (atRiskQty <= 0) continue;
 
       let bestDest: any = null;
       let maxDestCapacity = 0;
 
       for (const cs of candidateStores) {
-        const destSalesRow: any = localDb
-          .prepare(
-            `SELECT COALESCE(SUM(quantity), 0) as sold 
-             FROM sale_items si JOIN sales s ON s.id = si.sale_id
-             WHERE (s.store_id = ? OR s.store_id = ?) AND (si.medicine_id = ? OR si.medicine_id = ?)
-               AND s.created_at >= datetime('now', '-30 days')`
-          )
-          .get(cs.id, cs.id, batch.medicine_id, batch.medicine_id);
+        if (cs.id === batch.store_id) continue;
 
-        const destSold = Number(destSalesRow?.sold || 0);
+        const destSold = salesMap.get(`${cs.id}:${batch.medicine_id}`) || 0;
         const destDailyDemand = destSold / 30;
 
-        // Destination must sell faster than source
         if (destDailyDemand >= srcDailyDemand * minDailyDemandRatio && destDailyDemand >= 1.0) {
           const destCapacity = Math.floor(destDailyDemand * daysUntilExpiry);
           if (destCapacity > maxDestCapacity) {

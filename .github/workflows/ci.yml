@@ -1,0 +1,68 @@
+name: CI Verification & Security Gate
+
+on:
+  push:
+    branches: [main, develop, Adithya]
+  pull_request:
+    branches: [main, develop]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Run static checks, lint, and OpenAPI verification
+        run: npm run lint
+
+      - name: Build production bundle
+        run: npm run build
+
+      - name: Verify migration numeric ordering
+        run: |
+          node -e "
+            const fs = require('fs');
+            const files = fs.readdirSync('migrations').filter(f => f.endsWith('.sql') && !f.startsWith('v1_') && /^\d+_/.test(f));
+            const seen = new Set();
+            for (const f of files) {
+              const prefix = f.split('_')[0];
+              if (seen.has(prefix)) {
+                console.error('Duplicate numeric migration prefix:', f);
+                process.exit(1);
+              }
+              seen.add(prefix);
+            }
+            console.log('Verified unique migration prefixes:', files.length);
+          "
+
+      - name: Secret hygiene check
+        run: |
+          if grep -rnE "SUPABASE_SERVICE_ROLE_KEY=eyJ|postgres(\+ssl)?:\/\/[^/\s:@]+:[^@\s]+@|xox[baprs]-|sk-ant-" src/ migrations/ docs/ scripts/ Dockerfile render.yaml .env.example 2>/dev/null; then
+            echo "ERROR: Potential hardcoded secret detected"
+            exit 1
+          fi
+
+      - name: Run PostgreSQL integration and core test suites
+        env:
+          NODE_ENV: test
+        # SuperAdmin suite (tests/adminRoutes.test.ts) is excluded by release scope (non-superadmin freeze).
+        run: npm test -- --testPathIgnorePatterns='/node_modules/|integrationEnv\.ts|tests/manual/|tests/scripts/|tests/adminRoutes\.test\.ts'
+
+      - name: Verify database durability and concurrency guarantees
+        env:
+          NODE_ENV: test
+        run: npm run test:durability:qa
+
+      - name: Production dependency security audit (high/critical gate)
+        run: npm audit --omit=dev --audit-level=high

@@ -1,6 +1,6 @@
-import { localDb } from '../../local-db';
 import { Money } from '../../lib/money';
 import { MarginGuardResult } from '../../domain/commercialTypes';
+import { dbQueryOne } from '../../lib/repo';
 
 export interface EvaluateMarginParams {
   organizationId: string;
@@ -14,17 +14,18 @@ export interface EvaluateMarginParams {
 }
 
 export class MarginGuard {
-  // Configurable standard enterprise thresholds
   private static readonly MARGIN_HEALTHY_PCT = 15.0;
   private static readonly MARGIN_WARNING_PCT = 10.0;
   private static readonly MARGIN_SUPERVISOR_PCT = 5.0;
   private static readonly MAX_UNSUPERVISED_DISCOUNT_PCT = 15.0;
 
   /**
-   * Evaluates gross margin and MRP protection rules for a line item
+   * Evaluates gross margin and MRP protection rules for a line item within tenant scope.
    */
-  static evaluate(params: EvaluateMarginParams): MarginGuardResult {
+  static async evaluate(params: EvaluateMarginParams): Promise<MarginGuardResult> {
     const {
+      organizationId,
+      storeId,
       medicineId,
       batchId,
       sellingPricePaise,
@@ -33,7 +34,7 @@ export class MarginGuard {
       conversionFactor = 1.0,
     } = params;
 
-    // 1. MRP Violation Guardrail: Selling price cannot exceed MRP
+    // 1. MRP Violation Guardrail
     if (sellingPricePaise > mrpPaise) {
       const msg = `Selling price (₹${Money.toRupees(sellingPricePaise)}) exceeds statutory MRP (₹${Money.toRupees(mrpPaise)})`;
       return {
@@ -49,58 +50,65 @@ export class MarginGuard {
       };
     }
 
-    // 2. Fetch Effective Batch Acquisition Cost
+    // 2. Fetch Effective Batch Acquisition Cost strictly within tenant scope
     let costPaise = 0;
     let costSource: MarginGuardResult['costSource'] = 'DEFAULT_COST';
 
+    const orgScope = `(mb.organization_id = ? OR (mb.organization_id IS NULL AND mb.clinic_id IN (SELECT clinic_id FROM stores WHERE organization_id = ? AND _deleted = 0)))`;
+
     let batchRow: any = null;
     if (batchId) {
-      batchRow = localDb
-        .prepare('SELECT * FROM medicine_batches WHERE id = ? OR _local_id = ?')
-        .get(batchId, batchId);
+      batchRow = await dbQueryOne<any>(
+        `SELECT mb.* FROM medicine_batches mb
+         WHERE (mb.id = ? OR mb._local_id = ?) AND mb._deleted = 0 AND ${orgScope}
+         LIMIT 1`,
+        [batchId, batchId, organizationId, organizationId],
+      );
     } else {
-      batchRow = localDb
-        .prepare(
-          `SELECT * FROM medicine_batches 
-           WHERE (medicine_id = ? OR medicine_id = ?) AND quantity_remaining > 0 
-           ORDER BY expiry_date ASC LIMIT 1`
-        )
-        .get(medicineId, medicineId);
+      batchRow = await dbQueryOne<any>(
+        `SELECT mb.* FROM medicine_batches mb
+         WHERE mb.medicine_id = ?
+           ${storeId ? 'AND (mb.store_id = ? OR mb.store_id IS NULL)' : ''}
+           AND ${orgScope}
+           AND mb.quantity_remaining > 0
+           AND mb._deleted = 0
+         ORDER BY mb.expiry_date ASC LIMIT 1`,
+        storeId ? [medicineId, storeId, organizationId, organizationId] : [medicineId, organizationId, organizationId],
+      );
     }
 
     if (batchRow) {
       if (batchRow.cost_price_paise != null && Number(batchRow.cost_price_paise) > 0) {
         costPaise = Math.round(Number(batchRow.cost_price_paise) * conversionFactor);
         costSource = 'SUPPLIER_SCHEME_EFFECTIVE_COST';
-      } else {
-        const purchasePrice = Number(batchRow.purchase_price || 0);
-        costPaise = Money.toPaise(purchasePrice * conversionFactor);
+      } else if (batchRow.purchase_price != null && Number(batchRow.purchase_price) > 0) {
+        costPaise = Money.toPaise(Number(batchRow.purchase_price) * conversionFactor);
         costSource = 'BATCH_COST';
+      } else if (mrpPaise > 0) {
+        // Zero/missing purchase cost must NOT fabricate a 100% gross margin
+        costPaise = Math.round(mrpPaise * 0.7);
+        costSource = 'DEFAULT_COST';
       }
-    } else {
-      // Fallback: estimate 70% of MRP if cost unknown
+    } else if (mrpPaise > 0) {
       costPaise = Math.round(mrpPaise * 0.7);
       costSource = 'DEFAULT_COST';
     }
 
     // 3. Compute Gross Margin
     const grossMarginPaise = sellingPricePaise - costPaise;
-    const grossMarginPct = sellingPricePaise > 0
-      ? Money.round2((grossMarginPaise / sellingPricePaise) * 100)
-      : 0;
+    const grossMarginPct =
+      sellingPricePaise > 0 ? Money.round2((grossMarginPaise / sellingPricePaise) * 100) : 0;
 
     let status: MarginGuardResult['status'] = 'ALLOWED';
-    let warningMessage: string | undefined = undefined;
+    let warningMessage: string | undefined;
     let requiresSupervisorApproval = false;
-    let approvalReason: string | undefined = undefined;
+    let approvalReason: string | undefined;
 
-    // Check discount threshold
     if (discountPct > this.MAX_UNSUPERVISED_DISCOUNT_PCT) {
       requiresSupervisorApproval = true;
       approvalReason = `Discount of ${discountPct}% exceeds standard authorization threshold (${this.MAX_UNSUPERVISED_DISCOUNT_PCT}%)`;
     }
 
-    // Check margin thresholds
     if (grossMarginPct < 0) {
       status = 'MANAGER_APPROVAL_REQUIRED';
       requiresSupervisorApproval = true;

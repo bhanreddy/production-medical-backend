@@ -21,10 +21,12 @@ import {
 import { Router } from "express";
 import { requireAuth } from "../middleware/auth";
 import { requireRole } from "../middleware/rbac";
+import { joinIdOrLocal } from "../lib/repo";
 import { createSaleSchema, saleReturnSchema } from "../schemas/sale.schema";
 import { AppError } from "../lib/appError";
 import { enforcePlan } from "../middleware/planEnforcement";
 import { Money } from "../lib/money";
+import { businessDate } from "../lib/businessDate";
 import { DailySalesSummaryService } from "../services/dailySalesSummary";
 import { cloudDocumentNumber } from "../services/cloudDocumentNumber";
 import { InventoryPositionService } from "../services/inventoryPosition";
@@ -88,7 +90,7 @@ salesRouter.get("/", requireAuth, async (req, res, next) => {
     if (search) {
       conditions.push(`(invoice_number ILIKE ? OR payment_mode ILIKE ? OR EXISTS (
         SELECT 1 FROM customers c WHERE c.clinic_id = sales.clinic_id AND c._deleted = 0
-          AND (c.id = sales.customer_id OR c._local_id = sales.customer_id) AND c.name ILIKE ?
+          AND ${joinIdOrLocal('sales.customer_id', 'c.id', 'c._local_id')} AND c.name ILIKE ?
       ))`);
       const pattern = `%${search.replace(/[\\%_]/g, "\\$&")}%`;
       values.push(pattern, pattern, pattern);
@@ -242,6 +244,8 @@ salesRouter.post(
           resolvedBatchId: string;
           batchLocalId: string;
           currentStock: number;
+          authoritativeMrp: number;
+          authoritativeGst: number;
         }
       >();
       const reservedQuantities = new Map<string, number>();
@@ -264,11 +268,11 @@ salesRouter.post(
           );
         }
 
-        // Expired batch check
+        // Expired batch check (IST clinic business date)
         const expiry = (batch as any).expiry_date
           ? new Date((batch as any).expiry_date).toISOString().split("T")[0]
           : "";
-        const today = new Date().toISOString().split("T")[0];
+        const today = businessDate(new Date(), "Asia/Kolkata");
         if (expiry && expiry < today) {
           throw new AppError(
             400,
@@ -304,27 +308,38 @@ salesRouter.post(
           );
         }
 
+        const authoritativeMrp = Number((batch as any).mrp ?? (med as any).mrp ?? item.mrp);
+        const authoritativeGst = Number((med as any).gst_rate ?? item.gst_rate ?? 0);
+        if (!Number.isFinite(authoritativeMrp) || authoritativeMrp < 0) {
+          throw new AppError(400, `Invalid catalog price for ${(med as any).name}`, "INVALID_PRICE");
+        }
+        if (item.discount_pct < 0 || item.discount_pct > 100) {
+          throw new AppError(400, "Discount percentage must be between 0 and 100", "INVALID_DISCOUNT");
+        }
+
         resolvedIdsMap.set(`${item.medicine_id}:${item.batch_id}`, {
           resolvedMedicineId: (med as any).id,
           resolvedBatchId: (batch as any).id,
           batchLocalId: (batch as any)._local_id || (batch as any).id,
           currentStock: stockRemaining,
+          authoritativeMrp,
+          authoritativeGst,
         });
       }
 
-      // Money Calculations using Canonical Engine
+      // Money Calculations using Authoritative DB Price/GST & Canonical Engine
       const calculatedItems = parsed.items.map((item) => {
-        const lineCalc = Money.calculateLineItem({
-          quantity: item.quantity,
-          unitPrice: item.mrp,
-          discountPct: item.discount_pct,
-          gstRate: item.gst_rate,
-          isInterstate: false,
-          priceIncludesTax: parsed.price_includes_tax,
-        });
         const resolved = resolvedIdsMap.get(
           `${item.medicine_id}:${item.batch_id}`,
         )!;
+        const lineCalc = Money.calculateLineItem({
+          quantity: item.quantity,
+          unitPrice: resolved.authoritativeMrp,
+          discountPct: item.discount_pct,
+          gstRate: resolved.authoritativeGst,
+          isInterstate: false,
+          priceIncludesTax: parsed.price_includes_tax,
+        });
         return {
           item,
           lineCalc,
@@ -332,32 +347,57 @@ salesRouter.post(
         };
       });
 
-      const grandCalc = Money.calculateGrandTotal({
-        items: parsed.items.map((i) => ({
-          quantity: i.quantity,
-          unitPrice: i.mrp,
-          discountPct: i.discount_pct,
-          gstRate: i.gst_rate,
-        })),
+      const calcLines = calculatedItems.map(({ item, resolved }) => ({
+        quantity: item.quantity,
+        unitPrice: resolved.authoritativeMrp,
+        discountPct: item.discount_pct,
+        gstRate: resolved.authoritativeGst,
+      }));
+      const preliminaryCalc = Money.calculateGrandTotal({
+        items: calcLines,
         billDiscount: parsed.discount,
-        paidAmount: parsed.paid_amount,
+        paidAmount: parsed.paid_amount ?? 0,
         priceIncludesTax: parsed.price_includes_tax,
         isInterstate: false,
       });
+      const effectivePaidAmount =
+        parsed.paid_amount !== undefined
+          ? parsed.paid_amount
+          : parsed.payment_mode !== 'credit' && parsed.payment_status === 'paid'
+            ? preliminaryCalc.grandTotal
+            : 0;
+      const grandCalc =
+        effectivePaidAmount === (parsed.paid_amount ?? 0)
+          ? preliminaryCalc
+          : Money.calculateGrandTotal({
+              items: calcLines,
+              billDiscount: parsed.discount,
+              paidAmount: effectivePaidAmount,
+              priceIncludesTax: parsed.price_includes_tax,
+              isInterstate: false,
+            });
 
-      // Resolve customer_id
+      // Resolve and lock customer_id inside transaction
       let customerId = null;
       let customerObj: any = null;
       if (parsed.customer_id) {
-        const cust = await queryOne(
-          "customers",
-          "(_local_id=? OR id=?) AND clinic_id=?",
+        const [cust] = await queryRaw(
+          "SELECT * FROM customers WHERE (_local_id=? OR id=?) AND clinic_id=? AND deleted_at IS NULL FOR UPDATE",
           [parsed.customer_id, parsed.customer_id, clinicId],
         );
-        if (cust) {
-          customerId = (cust as any).id;
-          customerObj = cust;
+        if (!cust) {
+          throw new AppError(404, "Customer not found in this clinic", "CUSTOMER_NOT_FOUND");
         }
+        customerId = (cust as any).id;
+        customerObj = cust;
+      }
+
+      if (grandCalc.balanceDue > 0 && !customerId) {
+        throw new AppError(
+          400,
+          "Anonymous credit sales are prohibited. Assign a valid customer or pay in full.",
+          "INCOMPLETE_PAYMENT",
+        );
       }
 
       if (
@@ -421,9 +461,10 @@ salesRouter.post(
           medicine_id: resolved.resolvedMedicineId,
           batch_id: resolved.resolvedBatchId,
           quantity: item.quantity,
-          unit_price: item.mrp,
+          mrp: resolved.authoritativeMrp,
+          unit_price: resolved.authoritativeMrp,
           discount_pct: item.discount_pct,
-          gst_rate: item.gst_rate,
+          gst_rate: resolved.authoritativeGst,
           total: lineCalc.total,
           _local_id: item._local_id,
         };
@@ -437,31 +478,28 @@ salesRouter.post(
             entry.currentStock = newQuantity;
         stockUpdates.set(resolved.resolvedBatchId, newQuantity);
 
-        // Adjust Enterprise Inventory Position
-        beforePostgresCommit(() => {
-          if (storeId && organizationId) {
-            try {
-              InventoryPositionService.adjustStock({
-                organizationId,
-                medicineId: resolved.resolvedMedicineId,
-                batchId: resolved.resolvedBatchId,
-                locationType: "STORE",
-                storeId,
-                quantityDelta: -item.quantity,
-              });
-            } catch {
-              // If position not yet initialized, create on the fly
-              InventoryPositionService.getOrCreatePosition({
-                organizationId,
-                medicineId: resolved.resolvedMedicineId,
-                batchId: resolved.resolvedBatchId,
-                locationType: "STORE",
-                storeId,
-                initialStock: newQuantity,
-              });
-            }
+        // Adjust Enterprise Inventory Position atomically inside transaction
+        if (storeId && organizationId) {
+          try {
+            await InventoryPositionService.adjustStock({
+              organizationId,
+              medicineId: resolved.resolvedMedicineId,
+              batchId: resolved.resolvedBatchId,
+              locationType: "STORE",
+              storeId,
+              quantityDelta: -item.quantity,
+            });
+          } catch {
+            await InventoryPositionService.getOrCreatePosition({
+              organizationId,
+              medicineId: resolved.resolvedMedicineId,
+              batchId: resolved.resolvedBatchId,
+              locationType: "STORE",
+              storeId,
+              initialStock: newQuantity,
+            });
           }
-        });
+        }
 
         // Insert Immutable Stock Ledger Movement
         ledgerRows.push({
@@ -576,6 +614,7 @@ salesRouter.post(
       });
 
       // Insert return items + restore stock + adjust inventory position + record stock ledger
+      const requestedInPayloadByItem = new Map<string, number>();
       for (const retItem of parsed.items) {
         const origItem = (await queryOne("sale_items", "_local_id=? OR id=?", [
           retItem.sale_item_id,
@@ -607,16 +646,19 @@ salesRouter.post(
             "Return item does not belong to the original sale",
           );
         const [returned] = await queryRaw<{ quantity: number }>(
-          `SELECT COALESCE(SUM(ri.quantity), 0)::int AS quantity FROM sale_items ri JOIN sales rs ON rs.id = ri.sale_id WHERE ri.clinic_id = ? AND ri.sale_item_id = ? AND ri.deleted_at IS NULL AND rs.deleted_at IS NULL AND rs.is_return = true`,
+          `SELECT COALESCE(SUM(ABS(ri.quantity)), 0)::int AS quantity FROM sale_items ri JOIN sales rs ON rs.id = ri.sale_id WHERE ri.clinic_id = ? AND ri.sale_item_id = ? AND ri.deleted_at IS NULL AND rs.deleted_at IS NULL AND rs.is_return = true`,
           [clinicId, origItem.id],
         );
-        if (retItem.quantity + Number(returned.quantity) > origItem.quantity) {
+        const itemKey = String(origItem.id);
+        const cumulativeRequested = (requestedInPayloadByItem.get(itemKey) || 0) + retItem.quantity;
+        if (cumulativeRequested + Number(returned.quantity) > origItem.quantity) {
           throw new AppError(
             400,
-            `Return quantity (${retItem.quantity}) exceeds sold quantity (${origItem.quantity})`,
+            `Return quantity (${cumulativeRequested}) exceeds remaining returnable quantity (${Math.max(0, origItem.quantity - Number(returned.quantity))})`,
             "INVALID_RETURN_QUANTITY",
           );
         }
+        requestedInPayloadByItem.set(itemKey, cumulativeRequested);
 
         const itemUnitPrice = Number(origItem.unit_price || origItem.mrp || 0);
         const itemDisc = Number(origItem.discount_pct || 0);
@@ -643,7 +685,10 @@ salesRouter.post(
             medicine_id: origItem.medicine_id,
             batch_id: origItem.batch_id,
             quantity: retItem.quantity,
+            mrp: Number(origItem.mrp ?? itemUnitPrice),
             unit_price: itemUnitPrice,
+            discount_pct: itemDisc,
+            gst_rate: itemGst,
             total: itemCalc.total,
             reason: retItem.reason || "Customer return",
             _local_id: retItem._local_id,
@@ -652,11 +697,10 @@ salesRouter.post(
 
         // Restore batch stock atomically
         if (origItem.batch_id) {
-          const batch = (await queryOne(
-            "medicine_batches",
-            "(_local_id=? OR id=?) AND clinic_id=?",
+          const [batch] = await queryRaw<any>(
+            "SELECT * FROM medicine_batches WHERE (_local_id=? OR id=?) AND clinic_id=? AND deleted_at IS NULL FOR UPDATE",
             [origItem.batch_id, origItem.batch_id, clinicId],
-          )) as any;
+          );
           if (batch) {
             const restoredQty =
               Number(batch.quantity_remaining || 0) + retItem.quantity;
@@ -669,30 +713,28 @@ salesRouter.post(
               },
             });
 
-            // Adjust Inventory Position
-            beforePostgresCommit(() => {
-              if (storeId && organizationId) {
-                try {
-                  InventoryPositionService.adjustStock({
-                    organizationId,
-                    medicineId: origItem.medicine_id,
-                    batchId: origItem.batch_id,
-                    locationType: "STORE",
-                    storeId,
-                    quantityDelta: retItem.quantity,
-                  });
-                } catch {
-                  InventoryPositionService.getOrCreatePosition({
-                    organizationId,
-                    medicineId: origItem.medicine_id,
-                    batchId: origItem.batch_id,
-                    locationType: "STORE",
-                    storeId,
-                    initialStock: restoredQty,
-                  });
-                }
+            // Adjust Inventory Position inside transaction
+            if (storeId && organizationId) {
+              try {
+                await InventoryPositionService.adjustStock({
+                  organizationId,
+                  medicineId: origItem.medicine_id,
+                  batchId: origItem.batch_id,
+                  locationType: "STORE",
+                  storeId,
+                  quantityDelta: retItem.quantity,
+                });
+              } catch {
+                await InventoryPositionService.getOrCreatePosition({
+                  organizationId,
+                  medicineId: origItem.medicine_id,
+                  batchId: origItem.batch_id,
+                  locationType: "STORE",
+                  storeId,
+                  initialStock: restoredQty,
+                });
               }
-            });
+            }
 
             // Insert Immutable Stock Ledger Movement
             await localMutate({
@@ -797,50 +839,68 @@ salesRouter.post(
 // GET /api/sales/:id/invoice
 salesRouter.get("/:id/invoice", requireAuth, async (req, res, next) => {
   try {
+    const clinicId = req.user!.clinic_id!;
     const sale = (await queryOne(
       "sales",
       "(_local_id=? OR id=?) AND clinic_id=?",
-      [req.params.id, req.params.id, req.user!.clinic_id!],
+      [req.params.id, req.params.id, clinicId],
     )) as any;
     if (!sale) return res.status(404).json({ error: "Sale not found" });
 
-    const saleItems = await queryAll(
-      "sale_items",
-      "sale_id=? AND clinic_id=?",
-      [sale.id, req.user!.clinic_id!],
-    );
-    const clinic = (await queryOne("clinics", "id=?", [
-      req.user!.clinic_id!,
-    ])) as any;
+    const [saleItems, clinic] = await Promise.all([
+      queryAll("sale_items", "sale_id=? AND clinic_id=?", [sale.id, clinicId]),
+      queryOne("clinics", "id=?", [clinicId]),
+    ]);
 
-    // Attach medicine names
-    for (const item of saleItems) {
-      if ((item as any).medicine_id) {
-        const med = await queryOne("medicines", "_local_id=? OR id=?", [
-          (item as any).medicine_id,
-          (item as any).medicine_id,
-        ]);
-        (item as any).medicines = { name: (med as any)?.name ?? "" };
+    const medIds = [...new Set((saleItems as any[]).map((i) => i.medicine_id).filter(Boolean))];
+    const batchIds = [...new Set((saleItems as any[]).map((i) => i.batch_id).filter(Boolean))];
+    const medMap = new Map<string, any>();
+    const batchMap = new Map<string, any>();
+
+    if (medIds.length > 0) {
+      const ph = medIds.map(() => "?").join(",");
+      const meds = await queryRaw(
+        `SELECT id, _local_id, name FROM medicines WHERE clinic_id=? AND deleted_at IS NULL AND (_local_id IN (${ph}) OR id IN (${ph}))`,
+        [clinicId, ...medIds, ...medIds],
+      );
+      for (const m of meds) {
+        if (m.id) medMap.set(m.id, m);
+        if (m._local_id) medMap.set(m._local_id, m);
       }
-      if ((item as any).batch_id) {
-        const batch = await queryOne(
-          "medicine_batches",
-          "_local_id=? OR id=?",
-          [(item as any).batch_id, (item as any).batch_id],
-        );
-        (item as any).medicine_batches = {
-          batch_number: (batch as any)?.batch_number ?? "",
-          expiry_date: (batch as any)?.expiry_date ?? "",
+    }
+    if (batchIds.length > 0) {
+      const ph = batchIds.map(() => "?").join(",");
+      const batches = await queryRaw(
+        `SELECT id, _local_id, batch_number, expiry_date FROM medicine_batches WHERE clinic_id=? AND deleted_at IS NULL AND (_local_id IN (${ph}) OR id IN (${ph}))`,
+        [clinicId, ...batchIds, ...batchIds],
+      );
+      for (const b of batches) {
+        if (b.id) batchMap.set(b.id, b);
+        if (b._local_id) batchMap.set(b._local_id, b);
+      }
+    }
+
+    for (const item of saleItems as any[]) {
+      if (item.medicine_id) {
+        const med = medMap.get(item.medicine_id);
+        item.medicines = { name: med?.name ?? "" };
+      }
+      if (item.batch_id) {
+        const batch = batchMap.get(item.batch_id);
+        item.medicine_batches = {
+          batch_number: batch?.batch_number ?? "",
+          expiry_date: batch?.expiry_date ?? "",
         };
       }
     }
 
     let customerName = "Walk-in";
     if (sale.customer_id) {
-      const cust = await queryOne("customers", "_local_id=? OR id=?", [
-        sale.customer_id,
-        sale.customer_id,
-      ]);
+      const cust = await queryOne(
+        "customers",
+        "(_local_id=? OR id=?) AND clinic_id=?",
+        [sale.customer_id, sale.customer_id, clinicId],
+      );
       customerName = (cust as any)?.name ?? "Walk-in";
     }
 

@@ -33,3 +33,9 @@ Keep PostgreSQL backups/PITR enabled; they must include `app_runtime_checkpoints
 Run the ordinary Jest suite with an isolated `LOCAL_DB_PATH` and a test database URL, never live mutation credentials. Run `TEST_DATABASE_URL=postgresql://...@127.0.0.1:PORT/medical_catalyst_qa npm run test:durability` against a disposable database. This checks restart persistence, concurrent replica increments, atomic rollback of SQL/checkpoints/files, and delayed HTTP success including an actual deferred-constraint commit failure.
 
 After deployment, check `/api/health` for `status: ok` and `db.status: connected`, and confirm protected endpoints reject unauthenticated requests. A dedicated authenticated test account is needed to validate actual business workflows without touching customer records.
+
+## Pre-Production Security & Unavailable Integrations Checklist
+
+- **Rotate credentials & purge git history before public production launch:** Any Supabase, PostgreSQL, or JWT credentials ever committed in prior development history must be rotated and purged before customer traffic goes live.
+- **SSE & Graceful Shutdown:** `SIGTERM`/`SIGINT` drains HTTP connections, closes active SSE client streams immediately (`closeAllClients()`), stops the background job worker, and closes PostgreSQL pools.
+- **Unavailable External Clinical Providers:** `DefaultDrugKnowledgeProvider` returns `providerStatus: 'DISABLED_NO_KNOWLEDGE_PROVIDER'` until a licensed clinical DDI database is configured; prescription extraction OCR (`POST /api/prescriptions/:id/extract`) requires an external Anthropic API provider key. Neither should be represented as live without integration configuration.

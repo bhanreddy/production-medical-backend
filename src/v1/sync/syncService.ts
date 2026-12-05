@@ -1,8 +1,61 @@
+import { v4 as uuidv4 } from 'uuid';
 import { supabaseAdmin } from '../../config/supabase';
 import { generateInvoiceNumber } from '../../services/invoiceNumber';
-import { deductStock } from '../../services/stockLedger';
+import { cloudDocumentNumber } from '../../services/cloudDocumentNumber';
 import { createSaleSchema } from '../../schemas/sale.schema';
 import { publishSyncEvent } from '../redisOptional';
+import {
+  dbExecute,
+  dbMutate,
+  dbQueryOne,
+  isPostgresActive,
+  withDbTransaction,
+} from '../../lib/repo';
+import { Money } from '../../lib/money';
+import { InventoryPositionService } from '../../services/inventoryPosition';
+
+async function recordSyncConflict(params: {
+  clinicId: string;
+  deviceId: string;
+  tableName: string;
+  recordId: string;
+  localData: Record<string, unknown>;
+  remoteData: Record<string, unknown>;
+}): Promise<void> {
+  if (isPostgresActive() && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(params.recordId)) {
+    try {
+      await dbExecute(
+        `INSERT INTO sync_conflicts (clinic_id, device_id, table_name, record_id, local_data, remote_data, conflict_type, resolution)
+         VALUES (?, ?, ?, ?::uuid, ?::jsonb, ?::jsonb, 'VERSION_MISMATCH', 'MANUAL_PENDING')`,
+        [
+          params.clinicId,
+          params.deviceId,
+          params.tableName,
+          params.recordId,
+          JSON.stringify(params.localData),
+          JSON.stringify(params.remoteData),
+        ]
+      );
+      return;
+    } catch {
+      // Fallback to PostgREST below if repo insert is unavailable
+    }
+  }
+  try {
+    await supabaseAdmin.from('sync_conflicts').insert({
+      clinic_id: params.clinicId,
+      device_id: params.deviceId,
+      table_name: params.tableName,
+      record_id: params.recordId,
+      local_data: params.localData,
+      remote_data: params.remoteData,
+      conflict_type: 'VERSION_MISMATCH',
+      resolution: 'MANUAL_PENDING',
+    });
+  } catch {
+    // Non-fatal if sync_conflicts table or remote RPC is unavailable
+  }
+}
 
 function isUuid(s: string): boolean {
   return /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(s);
@@ -176,16 +229,26 @@ async function pushCustomer(
     const { data: row } = await supabaseAdmin.from('customers').select('id,sync_version').eq('id', rec.remoteId).eq('clinic_id', clinicId).single();
     if (!row) return { localId: rec.localId, remoteId: rec.remoteId, status: 'REJECTED' as const, version: rec.version, serverUpdatedAt: now, error: 'Not found' };
     if (row.sync_version !== rec.version) {
+      await recordSyncConflict({ clinicId, deviceId, tableName: 'customers', recordId: row.id, localData: rec.payload, remoteData: row });
       return { localId: rec.localId, remoteId: rec.remoteId, status: 'CONFLICT' as const, version: row.sync_version, serverUpdatedAt: now, conflictData: { expectedVersion: row.sync_version } };
     }
     const { data: upd, error } = await supabaseAdmin
       .from('customers')
-      .update({ deleted_at: now, updated_at: now, last_writer_device_id: deviceId })
+      .update({
+        deleted_at: now,
+        updated_at: now,
+        last_writer_device_id: deviceId,
+        sync_version: Number(row.sync_version || 1) + 1,
+      })
       .eq('id', rec.remoteId)
       .eq('clinic_id', clinicId)
+      .eq('sync_version', rec.version)
       .select('id,sync_version,updated_at')
-      .single();
+      .maybeSingle();
     if (error) throw error;
+    if (!upd) {
+      return { localId: rec.localId, remoteId: rec.remoteId, status: 'CONFLICT' as const, version: row.sync_version, serverUpdatedAt: now, conflictData: { expectedVersion: row.sync_version } };
+    }
     return { localId: rec.localId, remoteId: upd.id, status: 'ACCEPTED' as const, version: upd.sync_version, serverUpdatedAt: upd.updated_at };
   }
 
@@ -202,7 +265,18 @@ async function pushCustomer(
   };
 
   if (rec.operation === 'CREATE' || !rec.remoteId) {
-    const { data, error } = await supabaseAdmin.from('customers').insert({ ...base }).select('id,sync_version,updated_at').single();
+    if (rec.localId) {
+      const { data: existingLocal } = await supabaseAdmin
+        .from('customers')
+        .select('id,sync_version,updated_at')
+        .eq('clinic_id', clinicId)
+        .eq('_local_id', rec.localId)
+        .maybeSingle();
+      if (existingLocal) {
+        return { localId: rec.localId, remoteId: existingLocal.id, status: 'ACCEPTED' as const, version: existingLocal.sync_version, serverUpdatedAt: existingLocal.updated_at };
+      }
+    }
+    const { data, error } = await supabaseAdmin.from('customers').insert({ ...base, ...(rec.localId ? { _local_id: rec.localId } : {}) }).select('id,sync_version,updated_at').single();
     if (error) throw error;
     return { localId: rec.localId, remoteId: data.id, status: 'ACCEPTED' as const, version: data.sync_version, serverUpdatedAt: data.updated_at };
   }
@@ -210,16 +284,21 @@ async function pushCustomer(
   const { data: existing } = await supabaseAdmin.from('customers').select('sync_version').eq('id', rec.remoteId).eq('clinic_id', clinicId).single();
   if (!existing) return { localId: rec.localId, remoteId: rec.remoteId, status: 'REJECTED' as const, version: rec.version, serverUpdatedAt: now, error: 'Not found' };
   if (existing.sync_version !== rec.version) {
+    await recordSyncConflict({ clinicId, deviceId, tableName: 'customers', recordId: rec.remoteId, localData: rec.payload, remoteData: existing });
     return { localId: rec.localId, remoteId: rec.remoteId, status: 'CONFLICT' as const, version: existing.sync_version, serverUpdatedAt: now, conflictData: { expectedVersion: existing.sync_version } };
   }
   const { data, error } = await supabaseAdmin
     .from('customers')
-    .update({ ...base })
+    .update({ ...base, sync_version: Number(existing.sync_version || 1) + 1 })
     .eq('id', rec.remoteId)
     .eq('clinic_id', clinicId)
+    .eq('sync_version', rec.version)
     .select('id,sync_version,updated_at')
-    .single();
+    .maybeSingle();
   if (error) throw error;
+  if (!data) {
+    return { localId: rec.localId, remoteId: rec.remoteId, status: 'CONFLICT' as const, version: existing.sync_version, serverUpdatedAt: now, conflictData: { expectedVersion: existing.sync_version } };
+  }
   return { localId: rec.localId, remoteId: data.id, status: 'ACCEPTED' as const, version: data.sync_version, serverUpdatedAt: data.updated_at };
 }
 
@@ -231,16 +310,26 @@ async function pushSupplier(clinicId: string, deviceId: string, rec: PushRecord,
     const { data: row } = await supabaseAdmin.from('suppliers').select('sync_version').eq('id', rec.remoteId).eq('clinic_id', clinicId).single();
     if (!row) return { localId: rec.localId, remoteId: rec.remoteId, status: 'REJECTED' as const, version: rec.version, serverUpdatedAt: now, error: 'Not found' };
     if (row.sync_version !== rec.version) {
+      await recordSyncConflict({ clinicId, deviceId, tableName: 'suppliers', recordId: rec.remoteId, localData: rec.payload, remoteData: row });
       return { localId: rec.localId, remoteId: rec.remoteId, status: 'CONFLICT' as const, version: row.sync_version, serverUpdatedAt: now, conflictData: { expectedVersion: row.sync_version } };
     }
     const { data: upd, error } = await supabaseAdmin
       .from('suppliers')
-      .update({ deleted_at: now, updated_at: now, last_writer_device_id: deviceId })
+      .update({
+        deleted_at: now,
+        updated_at: now,
+        last_writer_device_id: deviceId,
+        sync_version: Number(row.sync_version || 1) + 1,
+      })
       .eq('id', rec.remoteId)
       .eq('clinic_id', clinicId)
+      .eq('sync_version', rec.version)
       .select('id,sync_version,updated_at')
-      .single();
+      .maybeSingle();
     if (error) throw error;
+    if (!upd) {
+      return { localId: rec.localId, remoteId: rec.remoteId, status: 'CONFLICT' as const, version: row.sync_version, serverUpdatedAt: now, conflictData: { expectedVersion: row.sync_version } };
+    }
     return { localId: rec.localId, remoteId: upd.id, status: 'ACCEPTED' as const, version: upd.sync_version, serverUpdatedAt: upd.updated_at };
   }
 
@@ -256,7 +345,18 @@ async function pushSupplier(clinicId: string, deviceId: string, rec: PushRecord,
   };
 
   if (rec.operation === 'CREATE' || !rec.remoteId) {
-    const { data, error } = await supabaseAdmin.from('suppliers').insert({ ...base }).select('id,sync_version,updated_at').single();
+    if (rec.localId) {
+      const { data: existingLocal } = await supabaseAdmin
+        .from('suppliers')
+        .select('id,sync_version,updated_at')
+        .eq('clinic_id', clinicId)
+        .eq('_local_id', rec.localId)
+        .maybeSingle();
+      if (existingLocal) {
+        return { localId: rec.localId, remoteId: existingLocal.id, status: 'ACCEPTED' as const, version: existingLocal.sync_version, serverUpdatedAt: existingLocal.updated_at };
+      }
+    }
+    const { data, error } = await supabaseAdmin.from('suppliers').insert({ ...base, ...(rec.localId ? { _local_id: rec.localId } : {}) }).select('id,sync_version,updated_at').single();
     if (error) throw error;
     return { localId: rec.localId, remoteId: data.id, status: 'ACCEPTED' as const, version: data.sync_version, serverUpdatedAt: data.updated_at };
   }
@@ -264,16 +364,21 @@ async function pushSupplier(clinicId: string, deviceId: string, rec: PushRecord,
   const { data: existing } = await supabaseAdmin.from('suppliers').select('sync_version').eq('id', rec.remoteId).eq('clinic_id', clinicId).single();
   if (!existing) return { localId: rec.localId, remoteId: rec.remoteId, status: 'REJECTED' as const, version: rec.version, serverUpdatedAt: now, error: 'Not found' };
   if (existing.sync_version !== rec.version) {
+    await recordSyncConflict({ clinicId, deviceId, tableName: 'suppliers', recordId: rec.remoteId, localData: rec.payload, remoteData: existing });
     return { localId: rec.localId, remoteId: rec.remoteId, status: 'CONFLICT' as const, version: existing.sync_version, serverUpdatedAt: now, conflictData: { expectedVersion: existing.sync_version } };
   }
   const { data, error } = await supabaseAdmin
     .from('suppliers')
-    .update({ ...base })
+    .update({ ...base, sync_version: Number(existing.sync_version || 1) + 1 })
     .eq('id', rec.remoteId)
     .eq('clinic_id', clinicId)
+    .eq('sync_version', rec.version)
     .select('id,sync_version,updated_at')
-    .single();
+    .maybeSingle();
   if (error) throw error;
+  if (!data) {
+    return { localId: rec.localId, remoteId: rec.remoteId, status: 'CONFLICT' as const, version: existing.sync_version, serverUpdatedAt: now, conflictData: { expectedVersion: existing.sync_version } };
+  }
   return { localId: rec.localId, remoteId: data.id, status: 'ACCEPTED' as const, version: data.sync_version, serverUpdatedAt: data.updated_at };
 }
 
@@ -289,16 +394,27 @@ async function pushMedicine(clinicId: string, deviceId: string, rec: PushRecord,
     const { data: row } = await supabaseAdmin.from('medicines').select('sync_version').eq('id', rec.remoteId).eq('clinic_id', clinicId).single();
     if (!row) return { localId: rec.localId, remoteId: rec.remoteId, status: 'REJECTED' as const, version: rec.version, serverUpdatedAt: now, error: 'Not found' };
     if (row.sync_version !== rec.version) {
+      await recordSyncConflict({ clinicId, deviceId, tableName: 'medicines', recordId: rec.remoteId, localData: rec.payload, remoteData: row });
       return { localId: rec.localId, remoteId: rec.remoteId, status: 'CONFLICT' as const, version: row.sync_version, serverUpdatedAt: now, conflictData: { expectedVersion: row.sync_version } };
     }
     const { data: upd, error } = await supabaseAdmin
       .from('medicines')
-      .update({ deleted_at: now, updated_at: now, last_writer_device_id: deviceId, is_active: false })
+      .update({
+        deleted_at: now,
+        updated_at: now,
+        last_writer_device_id: deviceId,
+        is_active: false,
+        sync_version: Number(row.sync_version || 1) + 1,
+      })
       .eq('id', rec.remoteId)
       .eq('clinic_id', clinicId)
+      .eq('sync_version', rec.version)
       .select('id,sync_version,updated_at')
-      .single();
+      .maybeSingle();
     if (error) throw error;
+    if (!upd) {
+      return { localId: rec.localId, remoteId: rec.remoteId, status: 'CONFLICT' as const, version: row.sync_version, serverUpdatedAt: now, conflictData: { expectedVersion: row.sync_version } };
+    }
     return { localId: rec.localId, remoteId: upd.id, status: 'ACCEPTED' as const, version: upd.sync_version, serverUpdatedAt: upd.updated_at };
   }
 
@@ -322,7 +438,18 @@ async function pushMedicine(clinicId: string, deviceId: string, rec: PushRecord,
   };
 
   if (rec.operation === 'CREATE' || !rec.remoteId) {
-    const { data, error } = await supabaseAdmin.from('medicines').insert({ ...base }).select('id,sync_version,updated_at').single();
+    if (rec.localId) {
+      const { data: existingLocal } = await supabaseAdmin
+        .from('medicines')
+        .select('id,sync_version,updated_at')
+        .eq('clinic_id', clinicId)
+        .eq('_local_id', rec.localId)
+        .maybeSingle();
+      if (existingLocal) {
+        return { localId: rec.localId, remoteId: existingLocal.id, status: 'ACCEPTED' as const, version: existingLocal.sync_version, serverUpdatedAt: existingLocal.updated_at };
+      }
+    }
+    const { data, error } = await supabaseAdmin.from('medicines').insert({ ...base, ...(rec.localId ? { _local_id: rec.localId } : {}) }).select('id,sync_version,updated_at').single();
     if (error) throw error;
     return { localId: rec.localId, remoteId: data.id, status: 'ACCEPTED' as const, version: data.sync_version, serverUpdatedAt: data.updated_at };
   }
@@ -330,16 +457,21 @@ async function pushMedicine(clinicId: string, deviceId: string, rec: PushRecord,
   const { data: existing } = await supabaseAdmin.from('medicines').select('sync_version').eq('id', rec.remoteId).eq('clinic_id', clinicId).single();
   if (!existing) return { localId: rec.localId, remoteId: rec.remoteId, status: 'REJECTED' as const, version: rec.version, serverUpdatedAt: now, error: 'Not found' };
   if (existing.sync_version !== rec.version) {
+    await recordSyncConflict({ clinicId, deviceId, tableName: 'medicines', recordId: rec.remoteId, localData: rec.payload, remoteData: existing });
     return { localId: rec.localId, remoteId: rec.remoteId, status: 'CONFLICT' as const, version: existing.sync_version, serverUpdatedAt: now, conflictData: { expectedVersion: existing.sync_version } };
   }
   const { data, error } = await supabaseAdmin
     .from('medicines')
-    .update({ ...base })
+    .update({ ...base, sync_version: Number(existing.sync_version || 1) + 1 })
     .eq('id', rec.remoteId)
     .eq('clinic_id', clinicId)
+    .eq('sync_version', rec.version)
     .select('id,sync_version,updated_at')
-    .single();
+    .maybeSingle();
   if (error) throw error;
+  if (!data) {
+    return { localId: rec.localId, remoteId: rec.remoteId, status: 'CONFLICT' as const, version: existing.sync_version, serverUpdatedAt: now, conflictData: { expectedVersion: existing.sync_version } };
+  }
   return { localId: rec.localId, remoteId: data.id, status: 'ACCEPTED' as const, version: data.sync_version, serverUpdatedAt: data.updated_at };
 }
 
@@ -356,16 +488,26 @@ async function pushExpense(clinicId: string, deviceId: string, rec: PushRecord, 
     const { data: row } = await supabaseAdmin.from('expenses').select('sync_version').eq('id', rec.remoteId).eq('clinic_id', clinicId).single();
     if (!row) return { localId: rec.localId, remoteId: rec.remoteId, status: 'REJECTED' as const, version: rec.version, serverUpdatedAt: now, error: 'Not found' };
     if (row.sync_version !== rec.version) {
+      await recordSyncConflict({ clinicId, deviceId, tableName: 'expenses', recordId: rec.remoteId, localData: rec.payload, remoteData: row });
       return { localId: rec.localId, remoteId: rec.remoteId, status: 'CONFLICT' as const, version: row.sync_version, serverUpdatedAt: now, conflictData: { expectedVersion: row.sync_version } };
     }
     const { data: upd, error } = await supabaseAdmin
       .from('expenses')
-      .update({ deleted_at: now, updated_at: now, last_writer_device_id: deviceId })
+      .update({
+        deleted_at: now,
+        updated_at: now,
+        last_writer_device_id: deviceId,
+        sync_version: Number(row.sync_version || 1) + 1,
+      })
       .eq('id', rec.remoteId)
       .eq('clinic_id', clinicId)
+      .eq('sync_version', rec.version)
       .select('id,sync_version,updated_at')
-      .single();
+      .maybeSingle();
     if (error) throw error;
+    if (!upd) {
+      return { localId: rec.localId, remoteId: rec.remoteId, status: 'CONFLICT' as const, version: row.sync_version, serverUpdatedAt: now, conflictData: { expectedVersion: row.sync_version } };
+    }
     return { localId: rec.localId, remoteId: upd.id, status: 'ACCEPTED' as const, version: upd.sync_version, serverUpdatedAt: upd.updated_at };
   }
 
@@ -382,7 +524,18 @@ async function pushExpense(clinicId: string, deviceId: string, rec: PushRecord, 
   };
 
   if (rec.operation === 'CREATE' || !rec.remoteId) {
-    const { data, error } = await supabaseAdmin.from('expenses').insert({ ...base }).select('id,sync_version,updated_at').single();
+    if (rec.localId) {
+      const { data: existingLocal } = await supabaseAdmin
+        .from('expenses')
+        .select('id,sync_version,updated_at')
+        .eq('clinic_id', clinicId)
+        .eq('_local_id', rec.localId)
+        .maybeSingle();
+      if (existingLocal) {
+        return { localId: rec.localId, remoteId: existingLocal.id, status: 'ACCEPTED' as const, version: existingLocal.sync_version, serverUpdatedAt: existingLocal.updated_at };
+      }
+    }
+    const { data, error } = await supabaseAdmin.from('expenses').insert({ ...base, ...(rec.localId ? { _local_id: rec.localId } : {}) }).select('id,sync_version,updated_at').single();
     if (error) throw error;
     return { localId: rec.localId, remoteId: data.id, status: 'ACCEPTED' as const, version: data.sync_version, serverUpdatedAt: data.updated_at };
   }
@@ -390,33 +543,22 @@ async function pushExpense(clinicId: string, deviceId: string, rec: PushRecord, 
   const { data: existing } = await supabaseAdmin.from('expenses').select('sync_version').eq('id', rec.remoteId).eq('clinic_id', clinicId).single();
   if (!existing) return { localId: rec.localId, remoteId: rec.remoteId, status: 'REJECTED' as const, version: rec.version, serverUpdatedAt: now, error: 'Not found' };
   if (existing.sync_version !== rec.version) {
+    await recordSyncConflict({ clinicId, deviceId, tableName: 'expenses', recordId: rec.remoteId, localData: rec.payload, remoteData: existing });
     return { localId: rec.localId, remoteId: rec.remoteId, status: 'CONFLICT' as const, version: existing.sync_version, serverUpdatedAt: now, conflictData: { expectedVersion: existing.sync_version } };
   }
   const { data, error } = await supabaseAdmin
     .from('expenses')
-    .update({ ...base })
+    .update({ ...base, sync_version: Number(existing.sync_version || 1) + 1 })
     .eq('id', rec.remoteId)
     .eq('clinic_id', clinicId)
+    .eq('sync_version', rec.version)
     .select('id,sync_version,updated_at')
-    .single();
-  if (error) throw error;
-  return { localId: rec.localId, remoteId: data.id, status: 'ACCEPTED' as const, version: data.sync_version, serverUpdatedAt: data.updated_at };
-}
-
-async function resolveBatchId(
-  clinicId: string,
-  medicineId: string,
-  batchNumber: string
-): Promise<string | null> {
-  const { data } = await supabaseAdmin
-    .from('medicine_batches')
-    .select('id')
-    .eq('clinic_id', clinicId)
-    .eq('medicine_id', medicineId)
-    .eq('batch_number', batchNumber)
-    .limit(1)
     .maybeSingle();
-  return data?.id ?? null;
+  if (error) throw error;
+  if (!data) {
+    return { localId: rec.localId, remoteId: rec.remoteId, status: 'CONFLICT' as const, version: existing.sync_version, serverUpdatedAt: now, conflictData: { expectedVersion: existing.sync_version } };
+  }
+  return { localId: rec.localId, remoteId: data.id, status: 'ACCEPTED' as const, version: data.sync_version, serverUpdatedAt: data.updated_at };
 }
 
 async function pushInvoiceAsSale(clinicId: string, deviceId: string, rec: PushRecord, now: string) {
@@ -431,120 +573,387 @@ async function pushInvoiceAsSale(clinicId: string, deviceId: string, rec: PushRe
     };
   }
 
-  const items = (rec.payload.items as Record<string, unknown>[]) || [];
-  const resolved: { medicine_id: string; batch_id: string; quantity: number; mrp: number; discount_pct: number; gst_rate: number }[] = [];
-  for (const it of items) {
-    const medId = String(it.medicineRemoteId ?? it.medicine_id ?? it.medicineId ?? '');
-    const medicineId = isUuid(medId) ? medId : '';
-    if (!medicineId) {
-      return { localId: rec.localId, remoteId: null, status: 'REJECTED' as const, version: rec.version, serverUpdatedAt: now, error: 'Each item needs medicine UUID (medicineRemoteId)' };
-    }
-    const batchNumber = String(it.batch ?? it.batchNumber ?? '');
-    const batchId = await resolveBatchId(clinicId, medicineId, batchNumber);
-    if (!batchId) {
-      return {
-        localId: rec.localId,
-        remoteId: null,
-        status: 'REJECTED' as const,
-        version: rec.version,
-        serverUpdatedAt: now,
-        error: `No batch for medicine ${medicineId} batch ${batchNumber}`,
-      };
-    }
-    resolved.push({
-      medicine_id: medicineId,
-      batch_id: batchId,
-      quantity: Number(it.qty ?? it.quantity ?? 0),
-      mrp: Number(it.unitPrice ?? it.mrp ?? 0),
-      discount_pct: Number(it.discount ?? it.discount_pct ?? 0),
-      gst_rate: Number(it.gst ?? it.gst_rate ?? 0),
-    });
-  }
-
-  const body = {
-    customer_id: rec.payload.customerId ?? rec.payload.customer_id ?? null,
-    discount: Number(rec.payload.discount ?? 0),
-    payment_mode: String(rec.payload.paymentMode ?? rec.payload.payment_mode ?? 'cash').toLowerCase(),
-    payment_status: String(rec.payload.paymentStatus ?? rec.payload.payment_status ?? 'paid').toLowerCase(),
-    paid_amount: Number(rec.payload.total ?? rec.payload.paid_amount ?? 0),
-    items: resolved,
-  };
-
-  const parsed = createSaleSchema.safeParse(body);
-  if (!parsed.success) {
+  const rawItems = (rec.payload.items as Record<string, unknown>[]) || [];
+  if (!Array.isArray(rawItems) || rawItems.length === 0) {
     return {
       localId: rec.localId,
       remoteId: null,
       status: 'REJECTED' as const,
       version: rec.version,
       serverUpdatedAt: now,
-      error: parsed.error.message,
+      error: 'Invoice must contain at least one line item',
     };
   }
 
-  const invoiceNumber =
-    (rec.payload.invoiceNumber as string) || (await generateInvoiceNumber(clinicId));
+  const idempotencyKey =
+    typeof rec.payload.idempotencyKey === 'string' && rec.payload.idempotencyKey.trim()
+      ? rec.payload.idempotencyKey.trim()
+      : typeof rec.payload.idempotency_key === 'string' && rec.payload.idempotency_key.trim()
+        ? rec.payload.idempotency_key.trim()
+        : rec.localId;
 
-  await deductStock(parsed.data.items, clinicId, supabaseAdmin);
+  return await withDbTransaction(async () => {
+    const existingSale = await dbQueryOne<{ id: string; _updated_at?: string; updated_at?: string }>(
+      `SELECT id, updated_at FROM sales
+       WHERE clinic_id = ? AND (_local_id = ? OR idempotency_key = ?) AND _deleted = 0
+       LIMIT 1`,
+      [clinicId, rec.localId, idempotencyKey]
+    );
+    if (existingSale) {
+      return {
+        localId: rec.localId,
+        remoteId: existingSale.id,
+        status: 'ACCEPTED' as const,
+        version: 1,
+        serverUpdatedAt: String(existingSale.updated_at || existingSale._updated_at || now),
+      };
+    }
 
-  const net = Number(rec.payload.total ?? 0);
-  const subtotal = Number(rec.payload.subtotal ?? net);
-  const gst_amount = Number(rec.payload.tax ?? rec.payload.gst_amount ?? 0);
+    const clinicRow = await dbQueryOne<{ organization_id?: string | null }>(
+      `SELECT organization_id FROM clinics WHERE id = ?`,
+      [clinicId]
+    );
+    let organizationId = clinicRow?.organization_id ?? null;
 
-  const { data: sale, error: saleErr } = await supabaseAdmin
-    .from('sales')
-    .insert({
-      clinic_id: clinicId,
-      customer_id: parsed.data.customer_id,
-      invoice_number: invoiceNumber,
-      sale_date: now,
-      subtotal,
-      discount: parsed.data.discount,
-      gst_amount,
-      net_amount: net,
-      payment_mode: parsed.data.payment_mode,
-      payment_status: parsed.data.payment_status,
-      paid_amount: parsed.data.paid_amount,
-      balance_due: Math.max(0, net - parsed.data.paid_amount),
-      updated_at: now,
-    })
-    .select('id,sync_version,updated_at')
-    .single();
-  if (saleErr) throw saleErr;
+    const resolvedItems: {
+      medicine_id: string;
+      batch_id: string;
+      store_id: string | null;
+      organization_id: string | null;
+      quantity: number;
+      mrp: number;
+      discount_pct: number;
+      gst_rate: number;
+      balance_after: number;
+    }[] = [];
 
-  const saleItems = parsed.data.items.map((it) => ({
-    clinic_id: clinicId,
-    sale_id: sale.id,
-    medicine_id: it.medicine_id,
-    batch_id: it.batch_id,
-    quantity: it.quantity,
-    mrp: it.mrp,
-    discount_pct: it.discount_pct,
-    gst_rate: it.gst_rate,
-    total: it.quantity * it.mrp * (1 - it.discount_pct / 100),
-  }));
+    for (const it of rawItems) {
+      const medId = String(it.medicineRemoteId ?? it.medicine_id ?? it.medicineId ?? '');
+      if (!isUuid(medId)) {
+        return {
+          localId: rec.localId,
+          remoteId: null,
+          status: 'REJECTED' as const,
+          version: rec.version,
+          serverUpdatedAt: now,
+          error: 'Each item needs medicine UUID (medicineRemoteId)',
+        };
+      }
 
-  const { error: siErr } = await supabaseAdmin.from('sale_items').insert(saleItems);
-  if (siErr) throw siErr;
+      const qty = Math.trunc(Number(it.qty ?? it.quantity ?? 0));
+      if (!Number.isFinite(qty) || qty <= 0) {
+        return {
+          localId: rec.localId,
+          remoteId: null,
+          status: 'REJECTED' as const,
+          version: rec.version,
+          serverUpdatedAt: now,
+          error: `Invalid quantity for medicine ${medId}`,
+        };
+      }
 
-  await supabaseAdmin.from('stock_ledger').insert({
-    clinic_id: clinicId,
-    medicine_id: resolved[0]?.medicine_id,
-    movement_type: 'SALE',
-    reference_id: sale.id,
-    reference_type: 'INVOICE',
-    qty_change: -resolved.reduce((s, x) => s + x.quantity, 0),
-    note: `Invoice ${invoiceNumber}`,
-    device_id: deviceId,
+      const explicitBatchId = String(it.batchRemoteId ?? it.batch_id ?? it.batchId ?? '');
+      const batchNumber = String(it.batch ?? it.batchNumber ?? '');
+
+      const medRow = await dbQueryOne<{ id: string; gst_rate: number; mrp?: number; organization_id?: string | null }>(
+        `SELECT id, gst_rate, organization_id FROM medicines WHERE id = ? AND clinic_id = ? AND _deleted = 0 LIMIT 1`,
+        [medId, clinicId]
+      );
+      if (!medRow) {
+        return {
+          localId: rec.localId,
+          remoteId: null,
+          status: 'REJECTED' as const,
+          version: rec.version,
+          serverUpdatedAt: now,
+          error: `Medicine ${medId} not found in clinic`,
+        };
+      }
+      if (!organizationId && medRow.organization_id) {
+        organizationId = medRow.organization_id;
+      }
+
+      const batchRow = isUuid(explicitBatchId)
+        ? await dbQueryOne<{
+            id: string;
+            batch_number: string;
+            expiry_date: string;
+            mrp: number;
+            quantity_remaining: number;
+            is_disposed: boolean | number;
+            store_id: string | null;
+            organization_id: string | null;
+          }>(
+            `SELECT id, batch_number, expiry_date, mrp, quantity_remaining, is_disposed, store_id, organization_id
+             FROM medicine_batches
+             WHERE id = ? AND clinic_id = ? AND medicine_id = ? AND _deleted = 0
+             FOR UPDATE`,
+            [explicitBatchId, clinicId, medId]
+          )
+        : await dbQueryOne<{
+            id: string;
+            batch_number: string;
+            expiry_date: string;
+            mrp: number;
+            quantity_remaining: number;
+            is_disposed: boolean | number;
+            store_id: string | null;
+            organization_id: string | null;
+          }>(
+            `SELECT id, batch_number, expiry_date, mrp, quantity_remaining, is_disposed, store_id, organization_id
+             FROM medicine_batches
+             WHERE clinic_id = ? AND medicine_id = ? AND batch_number = ? AND _deleted = 0
+             LIMIT 1 FOR UPDATE`,
+            [clinicId, medId, batchNumber]
+          );
+
+      if (!batchRow) {
+        return {
+          localId: rec.localId,
+          remoteId: null,
+          status: 'REJECTED' as const,
+          version: rec.version,
+          serverUpdatedAt: now,
+          error: `No batch for medicine ${medId} batch ${batchNumber || explicitBatchId}`,
+        };
+      }
+      if (batchRow.is_disposed === true || batchRow.is_disposed === 1) {
+        return {
+          localId: rec.localId,
+          remoteId: null,
+          status: 'REJECTED' as const,
+          version: rec.version,
+          serverUpdatedAt: now,
+          error: `Batch ${batchRow.batch_number} is disposed`,
+        };
+      }
+      if (Number(batchRow.quantity_remaining) < qty) {
+        return {
+          localId: rec.localId,
+          remoteId: null,
+          status: 'REJECTED' as const,
+          version: rec.version,
+          serverUpdatedAt: now,
+          error: `Insufficient stock for batch ${batchRow.batch_number} (available ${batchRow.quantity_remaining}, requested ${qty})`,
+        };
+      }
+      if (!organizationId && batchRow.organization_id) {
+        organizationId = batchRow.organization_id;
+      }
+
+      const unitPrice = Number(batchRow.mrp ?? it.unitPrice ?? it.mrp ?? 0);
+      const gstRate = Number(medRow.gst_rate ?? it.gst ?? it.gst_rate ?? 0);
+      const discountPct = Math.min(100, Math.max(0, Number(it.discount ?? it.discount_pct ?? 0)));
+
+      resolvedItems.push({
+        medicine_id: medId,
+        batch_id: batchRow.id,
+        store_id: batchRow.store_id ?? null,
+        organization_id: batchRow.organization_id ?? organizationId,
+        quantity: qty,
+        mrp: unitPrice,
+        discount_pct: discountPct,
+        gst_rate: gstRate,
+        balance_after: Number(batchRow.quantity_remaining) - qty,
+      });
+    }
+
+    const rawCustomerId = rec.payload.customerId ?? rec.payload.customer_id ?? null;
+    const customerId = rawCustomerId && isUuid(String(rawCustomerId)) ? String(rawCustomerId) : null;
+    const body = {
+      customer_id: customerId,
+      discount: Math.max(0, Number(rec.payload.discount ?? 0)),
+      payment_mode: String(rec.payload.paymentMode ?? rec.payload.payment_mode ?? 'cash').toLowerCase(),
+      payment_status: String(rec.payload.paymentStatus ?? rec.payload.payment_status ?? 'paid').toLowerCase(),
+      paid_amount: Math.max(0, Number(rec.payload.paid_amount ?? rec.payload.total ?? 0)),
+      items: resolvedItems.map((it) => ({
+        medicine_id: it.medicine_id,
+        batch_id: it.batch_id,
+        quantity: it.quantity,
+        mrp: it.mrp,
+        discount_pct: it.discount_pct,
+        gst_rate: it.gst_rate,
+      })),
+    };
+
+    const parsed = createSaleSchema.safeParse(body);
+    if (!parsed.success) {
+      return {
+        localId: rec.localId,
+        remoteId: null,
+        status: 'REJECTED' as const,
+        version: rec.version,
+        serverUpdatedAt: now,
+        error: parsed.error.message,
+      };
+    }
+
+    const grandCalc = Money.calculateGrandTotal({
+      items: resolvedItems.map((it) => ({
+        quantity: it.quantity,
+        unitPrice: it.mrp,
+        discountPct: it.discount_pct,
+        gstRate: it.gst_rate,
+      })),
+      billDiscount: parsed.data.discount,
+      paidAmount: parsed.data.payment_mode === 'credit' ? 0 : parsed.data.paid_amount,
+      priceIncludesTax: true,
+    });
+
+    if (customerId) {
+      const customerRow = await dbQueryOne<{ id: string }>(
+        `SELECT id FROM customers WHERE id = ? AND clinic_id = ? AND _deleted = 0 FOR UPDATE`,
+        [customerId, clinicId]
+      );
+      if (!customerRow) {
+        return {
+          localId: rec.localId,
+          remoteId: null,
+          status: 'REJECTED' as const,
+          version: rec.version,
+          serverUpdatedAt: now,
+          error: 'Customer not found in clinic',
+        };
+      }
+    } else if (grandCalc.balanceDue > 0 || parsed.data.payment_mode === 'credit') {
+      return {
+        localId: rec.localId,
+        remoteId: null,
+        status: 'REJECTED' as const,
+        version: rec.version,
+        serverUpdatedAt: now,
+        error: 'Anonymous walk-in sales cannot leave an unpaid credit balance',
+      };
+    }
+
+    // Atomically deduct batch stock inside transaction with conditional guard
+    const defaultStoreId = resolvedItems.find((i) => i.store_id)?.store_id ?? null;
+    for (const item of resolvedItems) {
+      const deductRes = await dbExecute(
+        `UPDATE medicine_batches
+         SET quantity_remaining = quantity_remaining - ?, updated_at = ?
+         WHERE id = ? AND clinic_id = ? AND quantity_remaining >= ?`,
+        [item.quantity, now, item.batch_id, clinicId, item.quantity]
+      );
+      if (deductRes.changes === 0) {
+        throw new Error(`Insufficient stock during atomic deduction for batch ${item.batch_id}`);
+      }
+      if (item.organization_id && item.store_id) {
+        await InventoryPositionService.adjustStock({
+          organizationId: item.organization_id,
+          medicineId: item.medicine_id,
+          batchId: item.batch_id,
+          locationType: 'STORE',
+          storeId: item.store_id,
+          quantityDelta: -item.quantity,
+        });
+      }
+    }
+
+    const invoiceNumber =
+      (typeof rec.payload.invoiceNumber === 'string' && rec.payload.invoiceNumber.trim()) ||
+      (isPostgresActive()
+        ? await cloudDocumentNumber(clinicId, 'CLI')
+        : await generateInvoiceNumber(clinicId).catch(() => cloudDocumentNumber(clinicId, 'CLI')));
+
+    const saleId = uuidv4();
+    await dbMutate({
+      table: 'sales',
+      operation: 'INSERT',
+      data: {
+        id: saleId,
+        _local_id: rec.localId,
+        organization_id: organizationId,
+        store_id: defaultStoreId,
+        clinic_id: clinicId,
+        customer_id: customerId,
+        invoice_number: invoiceNumber,
+        sale_date: now,
+        subtotal: grandCalc.subtotal,
+        discount: grandCalc.totalDiscount,
+        gst_amount: grandCalc.totalGst,
+        net_amount: grandCalc.grandTotal,
+        grand_total: grandCalc.grandTotal,
+        payment_mode: parsed.data.payment_mode,
+        payment_status:
+          grandCalc.balanceDue <= 0 ? 'paid' : grandCalc.paidAmount > 0 ? 'partial' : 'credit',
+        paid_amount: grandCalc.paidAmount,
+        balance_due: grandCalc.balanceDue,
+        idempotency_key: idempotencyKey,
+      },
+    });
+
+    for (const item of resolvedItems) {
+      const lineCalc = Money.calculateLineItem({
+        quantity: item.quantity,
+        unitPrice: item.mrp,
+        discountPct: item.discount_pct,
+        gstRate: item.gst_rate,
+        priceIncludesTax: true,
+      });
+
+      await dbMutate({
+        table: 'sale_items',
+        operation: 'INSERT',
+        data: {
+          id: uuidv4(),
+          organization_id: item.organization_id ?? organizationId,
+          store_id: item.store_id ?? defaultStoreId,
+          clinic_id: clinicId,
+          sale_id: saleId,
+          medicine_id: item.medicine_id,
+          batch_id: item.batch_id,
+          quantity: item.quantity,
+          unit_price: lineCalc.unitPrice,
+          discount_pct: lineCalc.discountPct,
+          gst_rate: lineCalc.gstRate,
+          total: lineCalc.total,
+          mrp_paise: Money.toPaise(lineCalc.unitPrice),
+          unit_price_paise: Money.toPaise(lineCalc.unitPrice),
+          discount_amount_paise: Money.toPaise(lineCalc.discountAmount),
+          taxable_amount_paise: Money.toPaise(lineCalc.taxableAmount),
+          tax_amount_paise: Money.toPaise(lineCalc.gstAmount),
+        },
+      });
+
+      await dbMutate({
+        table: 'stock_ledger',
+        operation: 'INSERT',
+        data: {
+          id: uuidv4(),
+          organization_id: item.organization_id ?? organizationId,
+          store_id: item.store_id ?? defaultStoreId,
+          location_type: item.store_id || defaultStoreId ? 'STORE' : null,
+          clinic_id: clinicId,
+          medicine_id: item.medicine_id,
+          batch_id: item.batch_id,
+          movement_type: 'SALE',
+          quantity_delta: -item.quantity,
+          balance_after: item.balance_after,
+          reference_id: saleId,
+          reference_type: 'INVOICE',
+          notes: `Offline Sync Invoice ${invoiceNumber} (device ${deviceId})`,
+        },
+      });
+    }
+
+    if (customerId && grandCalc.balanceDue > 0) {
+      await dbExecute(
+        `UPDATE customers
+         SET outstanding_balance = COALESCE(outstanding_balance, 0) + ?, updated_at = ?
+         WHERE id = ? AND clinic_id = ?`,
+        [grandCalc.balanceDue, now, customerId, clinicId]
+      );
+    }
+
+    return {
+      localId: rec.localId,
+      remoteId: saleId,
+      status: 'ACCEPTED' as const,
+      version: 1,
+      serverUpdatedAt: now,
+    };
   });
-
-  return {
-    localId: rec.localId,
-    remoteId: sale.id,
-    status: 'ACCEPTED' as const,
-    version: sale.sync_version,
-    serverUpdatedAt: sale.updated_at,
-  };
 }
 
 function mapMedicineRow(r: Record<string, unknown>) {
@@ -609,6 +1018,59 @@ function mapSaleAsInvoice(r: Record<string, unknown>) {
   };
 }
 
+type CompositeTableCursor = {
+  updatedAt: string;
+  id: string;
+};
+
+function parseCompositeCursorParam(
+  sinceParam: string
+): { globalSince: string; cursors: Record<string, CompositeTableCursor> } {
+  if (!sinceParam || sinceParam === 'never') {
+    return { globalSince: new Date(0).toISOString(), cursors: {} };
+  }
+
+  let jsonCandidate = '';
+  if (sinceParam.startsWith('v1:')) {
+    try {
+      jsonCandidate = Buffer.from(sinceParam.slice(3), 'base64url').toString('utf8');
+    } catch {
+      jsonCandidate = '';
+    }
+  } else if (sinceParam.trim().startsWith('{')) {
+    jsonCandidate = sinceParam.trim();
+  }
+
+  if (jsonCandidate) {
+    try {
+      const decoded = JSON.parse(jsonCandidate) as {
+        since?: string;
+        cursors?: Record<string, { updatedAt?: string; id?: string }>;
+      };
+      const globalSince =
+        decoded.since && !Number.isNaN(new Date(decoded.since).getTime())
+          ? new Date(decoded.since).toISOString()
+          : new Date(0).toISOString();
+      const cursors: Record<string, CompositeTableCursor> = {};
+      if (decoded.cursors && typeof decoded.cursors === 'object') {
+        for (const [k, v] of Object.entries(decoded.cursors)) {
+          if (v && typeof v.updatedAt === 'string' && !Number.isNaN(new Date(v.updatedAt).getTime())) {
+            cursors[k] = {
+              updatedAt: new Date(v.updatedAt).toISOString(),
+              id: typeof v.id === 'string' ? v.id : '',
+            };
+          }
+        }
+      }
+      return { globalSince, cursors };
+    } catch {
+      // Fall through to legacy timestamp parser
+    }
+  }
+
+  return { globalSince: parseSince(sinceParam), cursors: {} };
+}
+
 export async function pullChanges(
   clinicId: string,
   deviceId: string,
@@ -616,9 +1078,11 @@ export async function pullChanges(
   tablesCsv: string,
   limit: number
 ) {
-  const since = parseSince(sinceParam);
+  const { globalSince, cursors: initialCursors } = parseCompositeCursorParam(sinceParam);
   const tables = tablesCsv.split(',').map((t) => t.trim()).filter(Boolean);
   const lim = Math.min(Math.max(limit || 500, 1), 500);
+  const serverTime = new Date().toISOString();
+
   const changes: {
     table: string;
     remoteId: string;
@@ -629,100 +1093,129 @@ export async function pullChanges(
     data: Record<string, unknown>;
   }[] = [];
 
-  const pushRows = (table: string, rows: Record<string, unknown>[], mapper: (r: Record<string, unknown>) => Record<string, unknown>) => {
+  const nextCursors: Record<string, CompositeTableCursor> = { ...initialCursors };
+  let anyTableHasMore = false;
+
+  const pushRows = (
+    tableKey: string,
+    rows: Record<string, unknown>[],
+    mapper: (r: Record<string, unknown>) => Record<string, unknown>,
+    perTableLimit: number
+  ) => {
+    if (rows.length >= perTableLimit) {
+      anyTableHasMore = true;
+    }
     for (const r of rows) {
       const deletedAt = (r.deleted_at as string) || null;
+      const updatedAt = String(r.updated_at || r.created_at || serverTime);
+      const id = String(r.id || '');
       changes.push({
-        table,
-        remoteId: r.id as string,
+        table: tableKey,
+        remoteId: id,
         operation: deletedAt ? 'DELETE' : 'UPSERT',
         version: Number(r.sync_version ?? 1),
-        updatedAt: (r.updated_at as string) || (r.created_at as string),
+        updatedAt,
         deletedAt,
         data: mapper(r),
       });
+      nextCursors[tableKey] = { updatedAt, id };
     }
   };
 
-  for (const t of tables) {
+  const tableMap: Record<
+    string,
+    { dbTable: string; mapper: (r: Record<string, unknown>) => Record<string, unknown> }
+  > = {
+    medicines: { dbTable: 'medicines', mapper: mapMedicineRow },
+    customers: { dbTable: 'customers', mapper: mapCustomerRow },
+    suppliers: { dbTable: 'suppliers', mapper: mapSupplierRow },
+    expenses: { dbTable: 'expenses', mapper: mapExpenseRow },
+    invoices: { dbTable: 'sales', mapper: mapSaleAsInvoice },
+    purchases: {
+      dbTable: 'purchases',
+      mapper: (r) => ({
+        ...r,
+        remoteId: r.id,
+        version: r.sync_version,
+        updatedAt: r.updated_at,
+        deletedAt: r.deleted_at,
+      }),
+    },
+  };
+
+  const queriedTables = new Set<string>();
+  for (let idx = 0; idx < tables.length; idx++) {
     if (changes.length >= lim) break;
-    const remaining = lim - changes.length;
-    if (t === 'medicines') {
-      const { data } = await supabaseAdmin
-        .from('medicines')
-        .select('*')
-        .eq('clinic_id', clinicId)
-        .gt('updated_at', since)
-        .order('updated_at', { ascending: true })
-        .limit(remaining);
-      pushRows('medicines', data || [], mapMedicineRow);
-    } else if (t === 'customers') {
-      const { data } = await supabaseAdmin
-        .from('customers')
-        .select('*')
-        .eq('clinic_id', clinicId)
-        .gt('updated_at', since)
-        .order('updated_at', { ascending: true })
-        .limit(remaining);
-      pushRows('customers', data || [], mapCustomerRow);
-    } else if (t === 'suppliers') {
-      const { data } = await supabaseAdmin
-        .from('suppliers')
-        .select('*')
-        .eq('clinic_id', clinicId)
-        .gt('updated_at', since)
-        .order('updated_at', { ascending: true })
-        .limit(remaining);
-      pushRows('suppliers', data || [], mapSupplierRow);
-    } else if (t === 'expenses') {
-      const { data } = await supabaseAdmin
-        .from('expenses')
-        .select('*')
-        .eq('clinic_id', clinicId)
-        .gt('updated_at', since)
-        .order('updated_at', { ascending: true })
-        .limit(remaining);
-      pushRows('expenses', data || [], mapExpenseRow);
-    } else if (t === 'invoices') {
-      const { data } = await supabaseAdmin
-        .from('sales')
-        .select('*')
-        .eq('clinic_id', clinicId)
-        .gt('updated_at', since)
-        .order('updated_at', { ascending: true })
-        .limit(remaining);
-      pushRows('invoices', data || [], mapSaleAsInvoice);
-    } else if (t === 'purchases') {
-      const { data } = await supabaseAdmin
-        .from('purchases')
-        .select('*')
-        .eq('clinic_id', clinicId)
-        .gt('updated_at', since)
-        .order('updated_at', { ascending: true })
-        .limit(remaining);
-      pushRows('purchases', data || [], (r) => ({ ...r, remoteId: r.id, version: r.sync_version, updatedAt: r.updated_at, deletedAt: r.deleted_at }));
+    const t = tables[idx]!;
+    const spec = tableMap[t];
+    if (!spec) continue;
+    queriedTables.add(t);
+
+    // Fair remaining quota per table so an earlier large table never starves later tables
+    const remainingBudget = lim - changes.length;
+    const remainingTables = Math.max(1, tables.length - idx);
+    const perTableLimit = Math.max(1, Math.ceil(remainingBudget / remainingTables));
+
+    const prevCur = nextCursors[t] ?? { updatedAt: globalSince, id: '' };
+    const { updatedAt: curUpdatedAt, id: curId } = prevCur;
+
+    let query = supabaseAdmin
+      .from(spec.dbTable)
+      .select('*')
+      .eq('clinic_id', clinicId);
+
+    if (curId && isUuid(curId)) {
+      query = query.or(`updated_at.gt.${curUpdatedAt},and(updated_at.eq.${curUpdatedAt},id.gt.${curId})`);
+    } else {
+      query = query.gt('updated_at', curUpdatedAt);
+    }
+
+    const { data, error } = await query
+      .order('updated_at', { ascending: true })
+      .order('id', { ascending: true })
+      .limit(perTableLimit);
+    if (error) throw error;
+
+    pushRows(t, data || [], spec.mapper, perTableLimit);
+  }
+
+  for (const t of tables) {
+    if (!nextCursors[t]) {
+      nextCursors[t] = queriedTables.has(t)
+        ? { updatedAt: serverTime, id: '' }
+        : { updatedAt: globalSince, id: '' };
     }
   }
 
-  const cursor =
-    changes.length > 0 ? changes[changes.length - 1]!.updatedAt : sinceParam === 'never' ? new Date().toISOString() : since;
-  const hasMore = changes.length >= lim;
+  const hasMore = changes.length >= lim || anyTableHasMore;
+  const cursorTsWatermark =
+    changes.length > 0
+      ? changes.reduce((minTs, c) => (c.updatedAt < minTs ? c.updatedAt : minTs), changes[0]!.updatedAt)
+      : serverTime;
+  const encodedCursor =
+    'v1:' +
+    Buffer.from(
+      JSON.stringify({ v: 1, since: cursorTsWatermark, cursors: nextCursors }),
+      'utf8'
+    ).toString('base64url');
 
   await supabaseAdmin.from('device_sync_cursors').upsert(
     {
       clinic_id: clinicId,
       device_id: deviceId,
-      cursor_ts: cursor,
-      updated_at: new Date().toISOString(),
+      cursor_ts: hasMore ? cursorTsWatermark : serverTime,
+      updated_at: serverTime,
     },
     { onConflict: 'clinic_id,device_id' }
   );
 
   return {
-    cursor,
+    cursor: encodedCursor,
+    cursorTs: hasMore ? cursorTsWatermark : serverTime,
+    cursors: nextCursors,
     hasMore,
     changes,
-    serverTime: new Date().toISOString(),
+    serverTime,
     totalChanges: changes.length,
   };
 }
@@ -733,12 +1226,48 @@ export async function seedFullPage(clinicId: string, page: number, limit: number
   const serverTime = new Date().toISOString();
 
   const [med, cust, sup, sal, pur, exp] = await Promise.all([
-    supabaseAdmin.from('medicines').select('*').eq('clinic_id', clinicId).range(offset, offset + lim - 1),
-    supabaseAdmin.from('customers').select('*').eq('clinic_id', clinicId).range(offset, offset + lim - 1),
-    supabaseAdmin.from('suppliers').select('*').eq('clinic_id', clinicId).range(offset, offset + lim - 1),
-    supabaseAdmin.from('sales').select('*, sale_items(*)').eq('clinic_id', clinicId).range(offset, offset + lim - 1),
-    supabaseAdmin.from('purchases').select('*').eq('clinic_id', clinicId).range(offset, offset + lim - 1),
-    supabaseAdmin.from('expenses').select('*').eq('clinic_id', clinicId).range(offset, offset + lim - 1),
+    supabaseAdmin
+      .from('medicines')
+      .select('*')
+      .eq('clinic_id', clinicId)
+      .order('created_at', { ascending: true })
+      .order('id', { ascending: true })
+      .range(offset, offset + lim - 1),
+    supabaseAdmin
+      .from('customers')
+      .select('*')
+      .eq('clinic_id', clinicId)
+      .order('created_at', { ascending: true })
+      .order('id', { ascending: true })
+      .range(offset, offset + lim - 1),
+    supabaseAdmin
+      .from('suppliers')
+      .select('*')
+      .eq('clinic_id', clinicId)
+      .order('created_at', { ascending: true })
+      .order('id', { ascending: true })
+      .range(offset, offset + lim - 1),
+    supabaseAdmin
+      .from('sales')
+      .select('*, sale_items(*)')
+      .eq('clinic_id', clinicId)
+      .order('created_at', { ascending: true })
+      .order('id', { ascending: true })
+      .range(offset, offset + lim - 1),
+    supabaseAdmin
+      .from('purchases')
+      .select('*')
+      .eq('clinic_id', clinicId)
+      .order('created_at', { ascending: true })
+      .order('id', { ascending: true })
+      .range(offset, offset + lim - 1),
+    supabaseAdmin
+      .from('expenses')
+      .select('*')
+      .eq('clinic_id', clinicId)
+      .order('created_at', { ascending: true })
+      .order('id', { ascending: true })
+      .range(offset, offset + lim - 1),
   ]);
 
   return {

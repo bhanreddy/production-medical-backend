@@ -36,7 +36,7 @@ export const errorHandler = (err: any, req: Request, res: Response, _next: NextF
   if (err instanceof ZodError) {
     return res.status(400).json({
       error: 'Validation failed',
-      details: err.errors,
+      details: err.issues,
     });
   }
 

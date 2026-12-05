@@ -1,13 +1,12 @@
 // threeWayMatchingService.ts — Enterprise Three-Way Matching (PO vs GRN vs Invoice) & Variance Engine
-import { localDb } from '../../local-db';
-import { localMutate } from '../../lib/localMutate';
-import { Money } from '../../lib/money';
+import { dbMutate, dbQuery, dbQueryOne, isPostgresActive, withDbTransaction } from '../../lib/repo';
 import { v4 as uuidv4 } from 'uuid';
 import {
   ThreeWayMatchStatus,
   PurchaseMatchResult,
 } from '../../domain/procurementTypes';
 import { ProcurementPolicyService } from './procurementPolicyService';
+import { AppError } from '../../lib/appError';
 
 export interface EvaluateMatchParams {
   organizationId: string;
@@ -32,31 +31,61 @@ export class ThreeWayMatchingService {
   /**
    * Evaluates Three-Way Match between PO, GRN, and Supplier Invoice
    */
-  static evaluateThreeWayMatch(params: EvaluateMatchParams): PurchaseMatchResult {
+  static async evaluateThreeWayMatch(params: EvaluateMatchParams): Promise<PurchaseMatchResult> {
     const { organizationId, invoiceId, poId, grnId, invoiceLines } = params;
-    const policy = ProcurementPolicyService.getPolicy(organizationId);
+    const policy = await ProcurementPolicyService.getPolicy(organizationId);
 
-    // Fetch PO items if poId exists
-    const poItemMap = new Map<string, any>();
+    // Fetch PO items if poId exists (tenant scoped) — separate maps prevent ID vs medicine_id collision
+    const poItemsById = new Map<string, any>();
+    const poItemsByMed = new Map<string, any>();
     if (poId) {
-      const poItems: any[] = localDb.prepare('SELECT * FROM purchase_order_items WHERE po_id = ? AND _deleted = 0').all(poId);
+      const poItems = await dbQuery<any>(
+        'SELECT * FROM purchase_order_items WHERE po_id = ? AND organization_id = ? AND _deleted = 0',
+        [poId, organizationId]
+      );
       for (const p of poItems) {
-        poItemMap.set(p.id, p);
-        poItemMap.set(p.medicine_id, p);
+        poItemsById.set(p.id, p);
+        if (!poItemsByMed.has(p.medicine_id)) poItemsByMed.set(p.medicine_id, p);
       }
     }
 
-    // Fetch GRN items if grnId exists
-    const grnItemMap = new Map<string, any>();
+    // Fetch GRN items if grnId exists (tenant scoped)
+    const grnItemsById = new Map<string, any>();
+    const grnItemsByMed = new Map<string, any>();
     if (grnId) {
-      const grnItems: any[] = localDb.prepare('SELECT * FROM goods_receipt_items WHERE grn_id = ? AND _deleted = 0').all(grnId);
+      const grnItems = await dbQuery<any>(
+        'SELECT * FROM goods_receipt_items WHERE grn_id = ? AND organization_id = ? AND _deleted = 0',
+        [grnId, organizationId]
+      );
       for (const g of grnItems) {
-        grnItemMap.set(g.id, g);
-        grnItemMap.set(g.medicine_id, g);
+        grnItemsById.set(g.id, g);
+        if (!grnItemsByMed.has(g.medicine_id)) grnItemsByMed.set(g.medicine_id, g);
+      }
+    }
+
+    // Cumulative prior invoiced quantity against this PO (prevents split-invoice quantity bypass)
+    const priorInvoicedByPoItem = new Map<string, number>();
+    const priorInvoicedByMed = new Map<string, number>();
+    if (poId) {
+      const priorLines = await dbQuery<any>(
+        `SELECT pii.po_item_id, pii.medicine_id, pii.quantity, pii.free_quantity
+         FROM purchase_invoice_items pii
+         JOIN purchase_invoices pi ON (pi.id = pii.invoice_id OR pi._local_id = pii.invoice_id)
+         WHERE pi.organization_id = ? AND pi.po_id = ? AND pi.id != ? AND pi.status != 'CANCELLED'
+           AND pi._deleted = 0 AND pii._deleted = 0`,
+        [organizationId, poId, invoiceId]
+      );
+      for (const pl of priorLines) {
+        const qty = Number(pl.quantity || 0) + Number(pl.free_quantity || 0);
+        if (pl.po_item_id) {
+          priorInvoicedByPoItem.set(pl.po_item_id, (priorInvoicedByPoItem.get(pl.po_item_id) || 0) + qty);
+        }
+        priorInvoicedByMed.set(pl.medicine_id, (priorInvoicedByMed.get(pl.medicine_id) || 0) + qty);
       }
     }
 
     let overallStatus: ThreeWayMatchStatus = 'MATCHED';
+    const overallFlags = new Set<ThreeWayMatchStatus>();
     let totalQuantityVariance = 0;
     let totalPriceVariancePaise = 0;
     let maxPriceVariancePct = 0;
@@ -66,23 +95,31 @@ export class ThreeWayMatchingService {
     let isException = false;
 
     const lineDetails: any[] = [];
+    const statusPriority: ThreeWayMatchStatus[] = [
+      'UNORDERED_ITEM',
+      'MISSING_GRN',
+      'QUANTITY_VARIANCE',
+      'PRICE_VARIANCE',
+      'TAX_VARIANCE',
+      'SCHEME_VARIANCE',
+    ];
 
     for (const invLine of invoiceLines) {
-      const poItem = invLine.poItemId ? poItemMap.get(invLine.poItemId) : poItemMap.get(invLine.medicineId);
-      const grnItem = invLine.grnItemId ? grnItemMap.get(invLine.grnItemId) : grnItemMap.get(invLine.medicineId);
+      const poItem = invLine.poItemId ? poItemsById.get(invLine.poItemId) : poItemsByMed.get(invLine.medicineId);
+      const grnItem = invLine.grnItemId ? grnItemsById.get(invLine.grnItemId) : grnItemsByMed.get(invLine.medicineId);
 
-      let lineMatchStatus: ThreeWayMatchStatus = 'MATCHED';
-      let lineVarianceNotes: string[] = [];
+      const varianceFlags = new Set<ThreeWayMatchStatus>();
+      const lineVarianceNotes: string[] = [];
 
       // 1. Unordered item check
       if (poId && !poItem) {
-        lineMatchStatus = 'UNORDERED_ITEM';
+        varianceFlags.add('UNORDERED_ITEM');
         lineVarianceNotes.push('Item not found on Purchase Order');
       }
 
       // 2. Missing GRN check
       if (grnId && !grnItem) {
-        lineMatchStatus = 'MISSING_GRN';
+        varianceFlags.add('MISSING_GRN');
         lineVarianceNotes.push('Item not found on Goods Receipt Note');
       }
 
@@ -98,7 +135,7 @@ export class ThreeWayMatchingService {
           maxPriceVariancePct = Math.max(maxPriceVariancePct, Math.abs(priceDiffPct));
 
           if (Math.abs(priceDiffPct) > policy.priceVarianceTolerancePct) {
-            lineMatchStatus = 'PRICE_VARIANCE';
+            varianceFlags.add('PRICE_VARIANCE');
             lineVarianceNotes.push(`Price variance of ${priceDiffPct.toFixed(2)}% (Invoice: ₹${(invRatePaise / 100).toFixed(2)}, PO: ₹${(poRatePaise / 100).toFixed(2)})`);
           } else {
             toleranceApplied = true;
@@ -107,31 +144,43 @@ export class ThreeWayMatchingService {
         }
       }
 
-      // 4. Quantity variance check (Invoice Quantity vs GRN Accepted Quantity)
+      // 4. Quantity variance check (Cumulative Invoiced Quantity vs GRN Accepted Quantity)
       if (grnItem) {
         const grnAcceptedQty = Number(grnItem.accepted_quantity || 0);
-        const invQty = invLine.quantity + (invLine.freeQuantity || 0);
+        const priorQty = invLine.poItemId
+          ? (priorInvoicedByPoItem.get(invLine.poItemId) || 0)
+          : (priorInvoicedByMed.get(invLine.medicineId) || 0);
+        const invQty = invLine.quantity + (invLine.freeQuantity || 0) + priorQty;
         const qtyDiff = invQty - grnAcceptedQty;
 
-        if (qtyDiff !== 0 && grnAcceptedQty > 0) {
+        if (qtyDiff !== 0) {
           totalQuantityVariance += qtyDiff;
-          const qtyDiffPct = (Math.abs(qtyDiff) / grnAcceptedQty) * 100;
-
-          if (qtyDiffPct > policy.quantityVarianceTolerancePct) {
-            lineMatchStatus = 'QUANTITY_VARIANCE';
-            lineVarianceNotes.push(`Quantity variance: Invoiced ${invQty} vs GRN Accepted ${grnAcceptedQty} (${qtyDiffPct.toFixed(2)}%)`);
+          if (grnAcceptedQty <= 0 && invQty > 0) {
+            varianceFlags.add('QUANTITY_VARIANCE');
+            lineVarianceNotes.push(`Quantity variance: Cumulative invoiced ${invQty} vs GRN Accepted 0`);
           } else {
-            toleranceApplied = true;
-            lineVarianceNotes.push(`Quantity variance of ${qtyDiffPct.toFixed(2)}% accepted within ${policy.quantityVarianceTolerancePct}% tolerance`);
+            const qtyDiffPct = (Math.abs(qtyDiff) / Math.max(1, grnAcceptedQty)) * 100;
+            if (qtyDiffPct > policy.quantityVarianceTolerancePct) {
+              varianceFlags.add('QUANTITY_VARIANCE');
+              lineVarianceNotes.push(`Quantity variance: Cumulative invoiced ${invQty} vs GRN Accepted ${grnAcceptedQty} (${qtyDiffPct.toFixed(2)}%)`);
+            } else {
+              toleranceApplied = true;
+              lineVarianceNotes.push(`Quantity variance of ${qtyDiffPct.toFixed(2)}% accepted within ${policy.quantityVarianceTolerancePct}% tolerance`);
+            }
           }
         }
       }
 
-      // 5. Tax variance check
+      // 5. Tax variance check (rate delta + computed tax variance in paise)
       if (poItem && invLine.gstRate !== undefined) {
         const poGst = Number(poItem.gst_rate ?? 12.0);
+        const discPct = Number(invLine.discountPct || 0);
+        const lineTaxablePaise = Math.round(invLine.purchaseRatePaise * invLine.quantity * (1 - discPct / 100));
+        const invTaxPaise = Math.round((lineTaxablePaise * invLine.gstRate) / 100);
+        const expectedTaxPaise = Math.round((lineTaxablePaise * poGst) / 100);
+        totalTaxVariancePaise += invTaxPaise - expectedTaxPaise;
         if (policy.taxVarianceExact && invLine.gstRate !== poGst) {
-          lineMatchStatus = 'TAX_VARIANCE';
+          varianceFlags.add('TAX_VARIANCE');
           lineVarianceNotes.push(`GST Rate variance: Invoiced ${invLine.gstRate}% vs PO ${poGst}%`);
         }
       }
@@ -141,20 +190,24 @@ export class ThreeWayMatchingService {
         const expectedFree = Number(poItem.free_quantity_expected || 0);
         const actualFree = Number(invLine.freeQuantity || (grnItem ? grnItem.free_quantity : 0));
         if (expectedFree > 0 && actualFree < expectedFree) {
-          lineMatchStatus = 'SCHEME_VARIANCE';
+          varianceFlags.add('SCHEME_VARIANCE');
           schemeVarianceSummary = `Expected ${expectedFree} free units, received ${actualFree} free units`;
           lineVarianceNotes.push(schemeVarianceSummary);
         }
       }
 
+      const lineMatchStatus: ThreeWayMatchStatus =
+        statusPriority.find((s) => varianceFlags.has(s)) || 'MATCHED';
+      for (const f of varianceFlags) overallFlags.add(f);
+
       if (lineMatchStatus !== 'MATCHED') {
-        overallStatus = lineMatchStatus;
         isException = true;
       }
 
       lineDetails.push({
         medicineId: invLine.medicineId,
         matchStatus: lineMatchStatus,
+        varianceFlags: Array.from(varianceFlags),
         notes: lineVarianceNotes.join('; '),
         invoiceQty: invLine.quantity,
         grnAcceptedQty: grnItem ? Number(grnItem.accepted_quantity || 0) : null,
@@ -163,8 +216,10 @@ export class ThreeWayMatchingService {
       });
     }
 
+    overallStatus = statusPriority.find((s) => overallFlags.has(s)) || 'MATCHED';
+
     const matchResultId = uuidv4();
-    const matchRecord = localMutate({
+    const matchRecord = await dbMutate({
       table: 'purchase_match_results',
       operation: 'INSERT',
       data: {
@@ -191,58 +246,69 @@ export class ThreeWayMatchingService {
   /**
    * Approve a match variance exception with supervisor authorization
    */
-  static approveMatchException(params: {
+  static async approveMatchException(params: {
     matchResultId: string;
     organizationId: string;
     approvedBy: string;
     userRole: string;
     reason: string;
-  }): PurchaseMatchResult {
+  }): Promise<PurchaseMatchResult> {
     const { matchResultId, organizationId, approvedBy, userRole, reason } = params;
-    const matchRow: any = localDb.prepare('SELECT * FROM purchase_match_results WHERE id = ? OR _local_id = ?').get(matchResultId, matchResultId);
-    if (!matchRow) throw new Error('Match result not found');
 
-    if (!reason || !reason.trim()) {
-      throw new Error('Approval reason is required for match variance exception');
-    }
+    return withDbTransaction(async () => {
+      const lockSuffix = isPostgresActive() ? ' FOR UPDATE' : '';
+      const matchRow = await dbQueryOne<any>(
+        `SELECT pmr.* FROM purchase_match_results pmr
+         JOIN purchase_invoices pinv ON (pinv.id = pmr.invoice_id OR pinv._local_id = pmr.invoice_id)
+         WHERE (pmr.id = ? OR pmr._local_id = ?) AND pinv.organization_id = ?${lockSuffix}`,
+        [matchResultId, matchResultId, organizationId]
+      );
+      if (!matchRow) throw new AppError(404, 'Match result not found');
 
-    const roleWeight: Record<string, number> = {
-      CASHIER: 1,
-      PHARMACIST: 2,
-      STORE_MANAGER: 3,
-      REGIONAL_MANAGER: 4,
-      HQ_PROCUREMENT: 5,
-      ADMIN: 10,
-      OWNER: 10,
-    };
-    if ((roleWeight[userRole.toUpperCase()] || 1) < 3) {
-      throw new Error('Unauthorized: Variance approval requires Store Manager or above');
-    }
+      if (!reason || !reason.trim()) {
+        throw new AppError(400, 'Approval reason is required for match variance exception');
+      }
 
-    const nowIso = new Date().toISOString();
-    const updated = localMutate({
-      table: 'purchase_match_results',
-      operation: 'UPDATE',
-      data: {
-        _local_id: matchRow._local_id || matchRow.id,
-        is_exception: 0,
-        match_status: 'MATCHED',
-        exception_approved_by: approvedBy,
-        exception_approved_at: nowIso,
-        exception_reason: reason,
-      },
+      const roleWeight: Record<string, number> = {
+        CASHIER: 1,
+        PHARMACIST: 2,
+        STORE_MANAGER: 3,
+        REGIONAL_MANAGER: 4,
+        HQ_PROCUREMENT: 5,
+        ADMIN: 10,
+        OWNER: 10,
+        SUPER_ADMIN: 10,
+      };
+      if ((roleWeight[userRole.toUpperCase()] || 1) < 3) {
+        throw new AppError(403, 'Unauthorized: Variance approval requires Store Manager or above');
+      }
+
+      const nowIso = new Date().toISOString();
+      const updated = await dbMutate({
+        table: 'purchase_match_results',
+        operation: 'UPDATE',
+        data: {
+          _local_id: matchRow._local_id || matchRow.id,
+          is_exception: 0,
+          match_status: 'MATCHED',
+          exception_approved_by: approvedBy,
+          exception_approved_at: nowIso,
+          exception_reason: reason,
+        },
+      });
+
+      // Also update invoice match status
+      await dbMutate({
+        table: 'purchase_invoices',
+        operation: 'UPDATE',
+        data: {
+          _local_id: matchRow.invoice_id,
+          match_status: 'MATCHED',
+        },
+        whereScope: { organization_id: organizationId },
+      });
+
+      return updated as any;
     });
-
-    // Also update invoice match status
-    localMutate({
-      table: 'purchase_invoices',
-      operation: 'UPDATE',
-      data: {
-        _local_id: matchRow.invoice_id,
-        match_status: 'MATCHED',
-      },
-    });
-
-    return updated as any;
   }
 }

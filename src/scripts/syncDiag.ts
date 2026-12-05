@@ -2,10 +2,14 @@
  * Run the offline-first migration directly via Supabase Management API.
  * Uses the service_role key to execute SQL.
  */
+import 'dotenv/config';
 import { createClient } from '@supabase/supabase-js';
 
-const SUPABASE_URL = process.env.SUPABASE_URL || 'https://mlbdrcdsalbrpcwyidqw.supabase.co';
-const SERVICE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY || 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im1sYmRyY2RzYWxicnBjd3lpZHF3Iiwicm9sZSI6InNlcnZpY2Vfcm9sZSIsImlhdCI6MTc3MDAzMzE5OSwiZXhwIjoyMDg1NjA5MTk5fQ.JXm6nUw6oMVFedHpnZF3Zv5CjC_3t_dratYu_eEqvnM';
+const SUPABASE_URL = process.env.SUPABASE_URL;
+const SERVICE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
+if (!SUPABASE_URL || !SERVICE_KEY) {
+  throw new Error('SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY must be set in environment variables');
+}
 
 const supabase = createClient(SUPABASE_URL, SERVICE_KEY, {
   db: { schema: 'public' },
@@ -53,8 +57,12 @@ async function runMigration() {
   
   // Use pg library directly
   const { default: pg } = await import('pg');
+  const databaseUrl = process.env.DATABASE_URL;
+  if (!databaseUrl) {
+    throw new Error('DATABASE_URL must be set in environment variables');
+  }
   const pool = new pg.Pool({
-    connectionString: 'postgresql://postgres.mlbdrcdsalbrpcwyidqw:Dengeyr@p00ka@aws-1-ap-south-1.pooler.supabase.com:6543/postgres',
+    connectionString: databaseUrl,
     ssl: { rejectUnauthorized: false },
   });
   

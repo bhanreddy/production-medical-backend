@@ -2,8 +2,10 @@
 module.exports = {
   preset: 'ts-jest',
   testEnvironment: 'node',
-  roots: ['<rootDir>/src/__tests__'],
-  setupFilesAfterEnv: ['<rootDir>/jest.setup.env.ts'],
+  roots: ['<rootDir>/tests'],
+  globalSetup: '<rootDir>/tests/jest.pg.globalSetup.cjs',
+  globalTeardown: '<rootDir>/tests/jest.pg.globalTeardown.cjs',
+  setupFilesAfterEnv: ['<rootDir>/tests/jest.setup.env.ts'],
   testTimeout: 30000,
   collectCoverageFrom: [
     'src/routes/**/*.ts',
@@ -13,8 +15,12 @@ module.exports = {
     '!src/**/*.d.ts',
   ],
   moduleFileExtensions: ['ts', 'js', 'json'],
-  testPathIgnorePatterns: ['/node_modules/', 'integrationEnv\\.ts'],
+  testMatch: ['<rootDir>/tests/**/*.test.ts'],
+  testPathIgnorePatterns: ['/node_modules/', 'integrationEnv\\.ts', '<rootDir>/tests/manual/', '<rootDir>/tests/scripts/'],
   moduleNameMapper: {
-    '^uuid$': '<rootDir>/jest.uuid.mock.js',
+    '^uuid$': '<rootDir>/tests/jest.uuid.mock.js',
+  },
+  transform: {
+    '^.+\\.tsx?$': ['ts-jest', { tsconfig: '<rootDir>/tests/tsconfig.json' }],
   },
 };

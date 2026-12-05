@@ -1,6 +1,7 @@
 import defaultSql from "../db";
 const sql = defaultSql;
 import { AsyncLocalStorage } from "node:async_hooks";
+import { logger } from "./logger";
 
 const transactions = new AsyncLocalStorage<{
   executor: typeof sql;
@@ -27,21 +28,16 @@ export async function withPostgresTransaction<T>(
     try {
       callback();
     } catch (error) {
-      console.error(
-        "Committed transaction: local projection update failed",
-        error,
-      );
+      logger.error("Committed transaction: local projection update failed", {
+        message: error instanceof Error ? error.message : String(error),
+      });
     }
   }
   return result as T;
 }
 
-/** Local projections must join the durable checkpoint before its SQL transaction commits. */
+/** Register a callback that runs inside the active PostgreSQL transaction before COMMIT. */
 export function beforePostgresCommit(callback: () => void | Promise<void>): void {
-  if (process.env.DURABLE_RUNTIME !== 'postgres') {
-    afterPostgresCommit(() => { void callback(); });
-    return;
-  }
   const transaction = transactions.getStore();
   if (transaction) transaction.beforeCommit.push(callback);
   else void callback();
@@ -58,6 +54,7 @@ export function afterPostgresCommit(callback: () => void): void {
 }
 
 import { v4 as uuidv4 } from "uuid";
+import { normalizePgValueForCol, translateSqlForPostgres } from "./sqlTranslate";
 
 /**
  * Standard query wrapper translating SQLite syntax to Postgres.
@@ -66,19 +63,19 @@ export async function queryRaw<T = any>(
   queryStr: string,
   params: any[] = [],
 ): Promise<T[]> {
-  // Convert sqlite "?" parameters to postgres "$1, $2, ..."
-  let pgQuery = queryStr;
-  let paramIndex = 1;
-  pgQuery = pgQuery.replace(/\?/g, () => `$${paramIndex++}`);
-
-  // Also clean SQLite-specific expressions if any
-  pgQuery = pgQuery.replace(/_deleted\s*=\s*0/gi, "deleted_at IS NULL");
-  pgQuery = pgQuery.replace(/_deleted\s*=\s*1/gi, "deleted_at IS NOT NULL");
+  const { sql: pgQuery, params: pgParams } = translateSqlForPostgres(queryStr, params);
 
   return (await (transactions.getStore()?.executor || sql).unsafe(
     pgQuery,
-    params,
+    pgParams,
   )) as T[];
+}
+
+const IDENTIFIER_RE = /^[a-z_][a-z0-9_]*$/i;
+function assertSafeIdentifier(name: string, kind: string): void {
+  if (!IDENTIFIER_RE.test(name)) {
+    throw new Error(`Unsafe SQL ${kind}: ${name}`);
+  }
 }
 
 export async function queryAll<T = any>(
@@ -86,6 +83,7 @@ export async function queryAll<T = any>(
   whereClause: string = "",
   params: any[] = [],
 ): Promise<T[]> {
+  assertSafeIdentifier(table, "table");
   let queryStr = `SELECT * FROM ${table} WHERE _deleted = 0`;
   if (whereClause) {
     queryStr += ` AND (${whereClause})`;
@@ -103,6 +101,7 @@ export async function queryOne<T = any>(
   whereClause: string = "",
   params: any[] = [],
 ): Promise<T | undefined> {
+  assertSafeIdentifier(table, "table");
   const rows = await queryAll<T>(table, whereClause, params);
   return rows[0];
 }
@@ -112,6 +111,7 @@ export async function queryCount(
   whereClause: string = "",
   params: any[] = [],
 ): Promise<number> {
+  assertSafeIdentifier(table, "table");
   let queryStr = `SELECT COUNT(*) as cnt FROM ${table} WHERE _deleted = 0`;
   if (whereClause) {
     queryStr += ` AND (${whereClause})`;
@@ -129,6 +129,7 @@ export async function localMutate({
   operation: "INSERT" | "UPDATE" | "DELETE";
   data: Record<string, any>;
 }) {
+  assertSafeIdentifier(table, "table");
   const sql = transactions.getStore()?.executor || defaultSql;
   const localId = data._local_id || data.id || uuidv4();
   const now = new Date().toISOString();
@@ -148,9 +149,11 @@ export async function localMutate({
     return { _local_id: localId, _deleted: 1, deleted_at: now };
   }
 
-  const payload: any = { ...data };
-  for (const key of Object.keys(payload))
-    if (payload[key] === undefined) delete payload[key];
+  const payload: any = {};
+  for (const [key, value] of Object.entries(data)) {
+    assertSafeIdentifier(key, "column");
+    if (value !== undefined) payload[key] = normalizePgValueForCol(key, value);
+  }
   delete payload._synced;
   delete payload._updated_at;
   delete payload._deleted;
@@ -189,8 +192,10 @@ export async function localInsertMany(table: string, rows: Record<string, any>[]
   const now = new Date().toISOString();
   const payloads = rows.map(row => {
     const payload: Record<string, any> = { ...row, _local_id: row._local_id || row.id || uuidv4(), updated_at: now };
-    for (const key of Object.keys(payload))
+    for (const key of Object.keys(payload)) {
       if (payload[key] === undefined || ['_synced', '_updated_at', '_deleted'].includes(key)) delete payload[key];
+      else payload[key] = normalizePgValueForCol(key, payload[key]);
+    }
     return payload;
   });
   const inserted = await executor<any[]>`

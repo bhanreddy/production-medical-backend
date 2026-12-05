@@ -1,6 +1,10 @@
 // orders.ts — Enterprise Omnichannel Order Management & Fulfilment Router
 import { Router } from 'express';
+import { z } from 'zod';
 import { requireAuth } from '../middleware/auth';
+import { enforcePlan } from '../middleware/planEnforcement';
+import { signShareToken, verifyShareToken } from '../lib/shareToken';
+import { dbQuery, dbQueryOne, joinIdOrLocal } from '../lib/repo';
 import { requireRole } from '../middleware/rbac';
 import { OrderLifecycleService } from '../services/oms/orderLifecycleService';
 import { OrderQuoteService } from '../services/oms/orderQuoteService';
@@ -13,20 +17,30 @@ import { RepeatOrderService } from '../services/oms/repeatOrderService';
 import { OrderEventService } from '../services/oms/orderEventService';
 import { CustomerAddressService } from '../services/oms/customerAddressService';
 import { OrderStateMachine } from '../services/oms/orderStateMachine';
-import { localDb } from '../local-db';
 import { AppError } from '../lib/appError';
 
 export const ordersRouter = Router();
 
 // Helper to resolve org ID from user
-function resolveOrgId(req: any): string {
-  return req.user?.organization_id || req.user?.clinic_id || 'default-org';
+async function resolveOrgId(req: any): Promise<string> {
+  if (req.user?.organization_id) return req.user.organization_id;
+  if (req.user?.clinic_id) {
+    const clinic = await dbQueryOne<{ organization_id?: string }>(
+      'SELECT organization_id FROM clinics WHERE id = ? OR _local_id = ?',
+      [req.user.clinic_id, req.user.clinic_id]
+    );
+    return clinic?.organization_id || req.user.clinic_id;
+  }
+  throw new AppError(403, 'Organization assignment required', 'ORG_REQUIRED');
 }
+
+const orderWriteRole = requireRole('OWNER', 'STORE_MANAGER', 'PHARMACIST', 'CASHIER', 'ADMIN', 'STAFF', 'SUPER_ADMIN');
+const clinicalRole = requireRole('OWNER', 'STORE_MANAGER', 'PHARMACIST', 'SUPER_ADMIN');
 
 // ── 1. GET /api/orders — List Orders Command Center ─────────────────────────
 ordersRouter.get('/', requireAuth, async (req, res, next) => {
   try {
-    const orgId = resolveOrgId(req);
+    const orgId = await resolveOrgId(req);
     const {
       store_id,
       channel,
@@ -41,88 +55,78 @@ ordersRouter.get('/', requireAuth, async (req, res, next) => {
       offset = 0,
     } = req.query;
 
-    let query = `
+    const safeLimit = Math.min(100, Math.max(1, Number(limit) || 50));
+    const safeOffset = Math.max(0, Number(offset) || 0);
+
+    let filterClause = `o.organization_id = ? AND o._deleted = 0 AND (o.deleted_at IS NULL)`;
+    const filterParams: any[] = [orgId];
+
+    if (store_id) {
+      filterClause += ` AND (o.fulfilment_store_id = ? OR o.requested_store_id = ?)`;
+      filterParams.push(store_id, store_id);
+    }
+    if (channel) {
+      filterClause += ` AND o.channel = ?`;
+      filterParams.push(channel);
+    }
+    if (fulfilment_type) {
+      filterClause += ` AND o.fulfilment_type = ?`;
+      filterParams.push(fulfilment_type);
+    }
+    if (status) {
+      filterClause += ` AND o.status = ?`;
+      filterParams.push(status);
+    }
+    if (prescription_status) {
+      filterClause += ` AND o.prescription_status = ?`;
+      filterParams.push(prescription_status);
+    }
+    if (payment_status) {
+      filterClause += ` AND o.payment_status = ?`;
+      filterParams.push(payment_status);
+    }
+    if (priority) {
+      filterClause += ` AND o.priority = ?`;
+      filterParams.push(priority);
+    }
+    if (customer_id) {
+      filterClause += ` AND o.customer_id = ?`;
+      filterParams.push(customer_id);
+    }
+    if (search) {
+      const s = `%${search}%`;
+      filterClause += ` AND (o.order_number LIKE ? OR c.name LIKE ? OR c.phone LIKE ?)`;
+      filterParams.push(s, s, s);
+    }
+
+    const query = `
       SELECT o.*, 
              c.name as customer_name, c.phone as customer_phone,
              s.name as fulfilment_store_name,
              (SELECT COUNT(*) FROM order_items WHERE order_id = o.id AND _deleted = 0) as item_count,
              (SELECT SUM(requested_quantity) FROM order_items WHERE order_id = o.id AND _deleted = 0) as total_units
       FROM orders o
-      LEFT JOIN customers c ON (o.customer_id = c.id OR o.customer_id = c._local_id)
-      LEFT JOIN stores s ON (o.fulfilment_store_id = s.id OR o.fulfilment_store_id = s._local_id)
-      WHERE o.organization_id = ? AND o._deleted = 0 AND (o.deleted_at IS NULL)
+      LEFT JOIN customers c ON ${joinIdOrLocal('o.customer_id', 'c.id', 'c._local_id')}
+      LEFT JOIN stores s ON ${joinIdOrLocal('o.fulfilment_store_id', 's.id', 's._local_id')}
+      WHERE ${filterClause}
+      ORDER BY o.created_at DESC LIMIT ? OFFSET ?
     `;
-    const params: any[] = [orgId];
 
-    if (store_id) {
-      query += ` AND (o.fulfilment_store_id = ? OR o.requested_store_id = ?)`;
-      params.push(store_id, store_id);
-    }
-    if (channel) {
-      query += ` AND o.channel = ?`;
-      params.push(channel);
-    }
-    if (fulfilment_type) {
-      query += ` AND o.fulfilment_type = ?`;
-      params.push(fulfilment_type);
-    }
-    if (status) {
-      query += ` AND o.status = ?`;
-      params.push(status);
-    }
-    if (prescription_status) {
-      query += ` AND o.prescription_status = ?`;
-      params.push(prescription_status);
-    }
-    if (payment_status) {
-      query += ` AND o.payment_status = ?`;
-      params.push(payment_status);
-    }
-    if (priority) {
-      query += ` AND o.priority = ?`;
-      params.push(priority);
-    }
-    if (customer_id) {
-      query += ` AND o.customer_id = ?`;
-      params.push(customer_id);
-    }
-    if (search) {
-      const s = `%${search}%`;
-      query += ` AND (o.order_number LIKE ? OR c.name LIKE ? OR c.phone LIKE ?)`;
-      params.push(s, s, s);
-    }
+    const rows = await dbQuery(query, [...filterParams, safeLimit, safeOffset]);
 
-    query += ` ORDER BY o.created_at DESC LIMIT ? OFFSET ?`;
-    params.push(Number(limit), Number(offset));
-
-    const rows = localDb.prepare(query).all(...params);
-
-    // Count total matching
-    let countQuery = `
+    // Count total matching with identical filters
+    const countQuery = `
       SELECT COUNT(*) as total FROM orders o
-      LEFT JOIN customers c ON (o.customer_id = c.id OR o.customer_id = c._local_id)
-      WHERE o.organization_id = ? AND o._deleted = 0 AND (o.deleted_at IS NULL)
+      LEFT JOIN customers c ON ${joinIdOrLocal('o.customer_id', 'c.id', 'c._local_id')}
+      WHERE ${filterClause}
     `;
-    const countParams: any[] = [orgId];
-    if (store_id) {
-      countQuery += ` AND (o.fulfilment_store_id = ? OR o.requested_store_id = ?)`;
-      countParams.push(store_id, store_id);
-    }
-    if (status) {
-      countQuery += ` AND o.status = ?`;
-      countParams.push(status);
-    }
-    if (customer_id) {
-      countQuery += ` AND o.customer_id = ?`;
-      countParams.push(customer_id);
-    }
-    const countRow: any = localDb.prepare(countQuery).get(...countParams);
+    const countRow = await dbQueryOne<{ total: number | string }>(countQuery, filterParams);
 
     res.json({
       data: rows,
       total: Number(countRow?.total || 0),
-      limit: Number(limit),
-      offset: Number(offset),
+      limit: safeLimit,
+      offset: safeOffset,
     });
   } catch (err) {
     next(err);
@@ -132,7 +136,7 @@ ordersRouter.get('/', requireAuth, async (req, res, next) => {
 // ── 2. GET /api/orders/metrics — Summary Statistics for Dashboard ───────────
 ordersRouter.get('/metrics', requireAuth, async (req, res, next) => {
   try {
-    const orgId = resolveOrgId(req);
+    const orgId = await resolveOrgId(req);
     const storeId = req.query.store_id as string;
 
     let filter = `organization_id = ? AND _deleted = 0 AND (deleted_at IS NULL)`;
@@ -142,26 +146,25 @@ ordersRouter.get('/metrics', requireAuth, async (req, res, next) => {
       params.push(storeId, storeId);
     }
 
-    const rows: any[] = localDb
-      .prepare(
-        `SELECT 
-           COUNT(*) as total_orders,
-           SUM(CASE WHEN status IN ('CREATED', 'DRAFT') THEN 1 ELSE 0 END) as new_orders,
-           SUM(CASE WHEN prescription_status = 'PENDING_REVIEW' THEN 1 ELSE 0 END) as rx_pending,
-           SUM(CASE WHEN status = 'CONFIRMED' OR status = 'INVENTORY_RESERVED' THEN 1 ELSE 0 END) as awaiting_pick,
-           SUM(CASE WHEN status = 'PICKING' THEN 1 ELSE 0 END) as picking,
-           SUM(CASE WHEN status = 'PACKED' THEN 1 ELSE 0 END) as packed,
-           SUM(CASE WHEN status = 'READY_FOR_PICKUP' THEN 1 ELSE 0 END) as ready_for_pickup,
-           SUM(CASE WHEN status = 'READY_FOR_DISPATCH' THEN 1 ELSE 0 END) as ready_for_dispatch,
-           SUM(CASE WHEN status = 'PARTIALLY_FULFILLED' THEN 1 ELSE 0 END) as partial,
-           SUM(CASE WHEN status = 'COMPLETED' THEN 1 ELSE 0 END) as completed_today,
-           SUM(CASE WHEN status = 'CANCELLED' THEN 1 ELSE 0 END) as cancelled,
-           SUM(CASE WHEN status = 'FAILED' THEN 1 ELSE 0 END) as failed,
-           SUM(CASE WHEN status = 'COMPLETED' THEN grand_total ELSE 0 END) as completed_value
-         FROM orders
-         WHERE ${filter}`
-      )
-      .all(...params);
+    const rows = await dbQuery<any>(
+      `SELECT 
+         COUNT(*) as total_orders,
+         SUM(CASE WHEN status IN ('CREATED', 'DRAFT') THEN 1 ELSE 0 END) as new_orders,
+         SUM(CASE WHEN prescription_status = 'PENDING_REVIEW' THEN 1 ELSE 0 END) as rx_pending,
+         SUM(CASE WHEN status = 'CONFIRMED' OR status = 'INVENTORY_RESERVED' THEN 1 ELSE 0 END) as awaiting_pick,
+         SUM(CASE WHEN status = 'PICKING' THEN 1 ELSE 0 END) as picking,
+         SUM(CASE WHEN status = 'PACKED' THEN 1 ELSE 0 END) as packed,
+         SUM(CASE WHEN status = 'READY_FOR_PICKUP' THEN 1 ELSE 0 END) as ready_for_pickup,
+         SUM(CASE WHEN status = 'READY_FOR_DISPATCH' THEN 1 ELSE 0 END) as ready_for_dispatch,
+         SUM(CASE WHEN status = 'PARTIALLY_FULFILLED' THEN 1 ELSE 0 END) as partial,
+         SUM(CASE WHEN status = 'COMPLETED' THEN 1 ELSE 0 END) as completed_today,
+         SUM(CASE WHEN status = 'CANCELLED' THEN 1 ELSE 0 END) as cancelled,
+         SUM(CASE WHEN status = 'FAILED' THEN 1 ELSE 0 END) as failed,
+         SUM(CASE WHEN status = 'COMPLETED' THEN grand_total ELSE 0 END) as completed_value
+       FROM orders
+       WHERE ${filter}`,
+      params
+    );
 
     const m = rows[0] || {};
     res.json({
@@ -189,13 +192,13 @@ ordersRouter.get('/metrics', requireAuth, async (req, res, next) => {
 // ── 3. GET /api/orders/fulfilment/candidates — Candidate Stores ─────────────
 ordersRouter.get('/fulfilment/candidates', requireAuth, async (req, res, next) => {
   try {
-    const orgId = resolveOrgId(req);
+    const orgId = await resolveOrgId(req);
     const itemsJson = req.query.items as string;
     const items = itemsJson ? JSON.parse(itemsJson) : [];
     const fulfilmentType = (req.query.fulfilment_type as any) || 'STORE_PICKUP';
     const requestedStoreId = (req.query.requested_store_id as string) || null;
 
-    const candidates = FulfilmentEngine.evaluateCandidates({
+    const candidates = await FulfilmentEngine.evaluateCandidates({
       organizationId: orgId,
       items,
       fulfilmentType,
@@ -211,14 +214,14 @@ ordersRouter.get('/fulfilment/candidates', requireAuth, async (req, res, next) =
 // ── 4. GET /api/orders/picking/queue — Store Pick Queue ───────────────────────
 ordersRouter.get('/picking/queue', requireAuth, async (req, res, next) => {
   try {
-    const orgId = resolveOrgId(req);
+    const orgId = await resolveOrgId(req);
     const storeId = (req.query.store_id as string) || (req.headers['x-store-id'] as string);
 
     if (!storeId) {
       throw new AppError(400, 'store_id parameter or x-store-id header is required', 'STORE_REQUIRED');
     }
 
-    const queue = OrderPickPackService.getStorePickQueue({
+    const queue = await OrderPickPackService.getStorePickQueue({
       organizationId: orgId,
       storeId,
     });
@@ -232,7 +235,7 @@ ordersRouter.get('/picking/queue', requireAuth, async (req, res, next) => {
 // ── 5. POST /api/orders/quote — Generate Server-Side Cart Quote ──────────────
 ordersRouter.post('/quote', requireAuth, async (req, res, next) => {
   try {
-    const orgId = resolveOrgId(req);
+    const orgId = await resolveOrgId(req);
     const {
       store_id,
       customer_id,
@@ -244,7 +247,7 @@ ordersRouter.post('/quote', requireAuth, async (req, res, next) => {
       delivery_charge_paise,
     } = req.body;
 
-    const quote = OrderQuoteService.generateQuote({
+    const quote = await OrderQuoteService.generateQuote({
       organizationId: orgId,
       storeId: store_id || null,
       customerId: customer_id || null,
@@ -263,10 +266,10 @@ ordersRouter.post('/quote', requireAuth, async (req, res, next) => {
 });
 
 // ── 6. POST /api/orders/draft — Create Unreserved Draft Order ─────────────────
-ordersRouter.post('/draft', requireAuth, async (req, res, next) => {
+ordersRouter.post('/draft', requireAuth, orderWriteRole, async (req, res, next) => {
   try {
-    const orgId = resolveOrgId(req);
-    const result = OrderLifecycleService.createDraftOrder({
+    const orgId = await resolveOrgId(req);
+    const result = await OrderLifecycleService.createDraftOrder({
       organizationId: orgId,
       customerId: req.body.customer_id,
       patientId: req.body.patient_id,
@@ -290,10 +293,10 @@ ordersRouter.post('/draft', requireAuth, async (req, res, next) => {
 });
 
 // ── 7. POST /api/orders/confirm — Authoritative Order Confirmation ───────────
-ordersRouter.post('/confirm', requireAuth, async (req, res, next) => {
+ordersRouter.post('/confirm', requireAuth, orderWriteRole, async (req, res, next) => {
   try {
-    const orgId = resolveOrgId(req);
-    const result = OrderLifecycleService.confirmOrder({
+    const orgId = await resolveOrgId(req);
+    const result = await OrderLifecycleService.confirmOrder({
       organizationId: orgId,
       customerId: req.body.customer_id,
       patientId: req.body.patient_id,
@@ -323,64 +326,49 @@ ordersRouter.post('/confirm', requireAuth, async (req, res, next) => {
 // ── 8. GET /api/orders/:id — Full Order Detail Tree ──────────────────────────
 ordersRouter.get('/:id', requireAuth, async (req, res, next) => {
   try {
-    const orgId = resolveOrgId(req);
+    const orgId = await resolveOrgId(req);
     const orderId = req.params.id;
 
-    const order: any = localDb
-      .prepare(
-        `SELECT o.*, 
-                c.name as customer_name, c.phone as customer_phone, c.email as customer_email,
-                s.name as store_name, s.store_code
-         FROM orders o
-         LEFT JOIN customers c ON (o.customer_id = c.id OR o.customer_id = c._local_id)
-         LEFT JOIN stores s ON (o.fulfilment_store_id = s.id OR o.fulfilment_store_id = s._local_id)
-         WHERE (o.id = ? OR o._local_id = ? OR o.order_number = ?) AND o.organization_id = ? AND o._deleted = 0`
-      )
-      .get(orderId, orderId, orderId, orgId);
+    const order = await dbQueryOne<any>(
+      `SELECT o.*, 
+              c.name as customer_name, c.phone as customer_phone, c.email as customer_email,
+              s.name as store_name, s.store_code
+       FROM orders o
+       LEFT JOIN customers c ON ${joinIdOrLocal('o.customer_id', 'c.id', 'c._local_id')}
+       LEFT JOIN stores s ON ${joinIdOrLocal('o.fulfilment_store_id', 's.id', 's._local_id')}
+       WHERE (o.id = ? OR o._local_id = ? OR o.order_number = ?) AND o.organization_id = ? AND o._deleted = 0`,
+      [orderId, orderId, orderId, orgId]
+    );
 
     if (!order) {
       throw new AppError(404, 'Order not found', 'ORDER_NOT_FOUND');
     }
 
-    const items = localDb
-      .prepare('SELECT * FROM order_items WHERE order_id = ? AND _deleted = 0 ORDER BY created_at ASC')
-      .all(order.id);
-
-    const addressSnapshot = localDb
-      .prepare('SELECT * FROM order_address_snapshots WHERE order_id = ?')
-      .get(order.id);
-
-    const commercialSnapshot = OrderQuoteService.getCommercialSnapshot(order.id, orgId);
-
-    const fulfilments = localDb
-      .prepare('SELECT * FROM order_fulfilments WHERE order_id = ? AND _deleted = 0')
-      .all(order.id);
-
-    const fulfilmentItems = localDb
-      .prepare('SELECT * FROM order_fulfilment_items WHERE order_id = ? AND _deleted = 0')
-      .all(order.id);
-
-    const packages = localDb
-      .prepare('SELECT * FROM order_packages WHERE order_id = ? AND _deleted = 0')
-      .all(order.id);
-
-    const packageItems = localDb
-      .prepare('SELECT * FROM order_package_items WHERE order_id = ? AND _deleted = 0')
-      .all(order.id);
-
-    const paymentTransactions = localDb
-      .prepare('SELECT * FROM payment_transactions WHERE order_id = ? AND _deleted = 0')
-      .all(order.id);
-
-    const substitutions = localDb
-      .prepare('SELECT * FROM order_substitutions WHERE order_id = ? AND _deleted = 0')
-      .all(order.id);
-
-    const refunds = localDb
-      .prepare('SELECT * FROM order_refunds WHERE order_id = ? AND _deleted = 0')
-      .all(order.id);
-
-    const timeline = OrderEventService.getTimeline(order.id, orgId);
+    const [
+      items,
+      addressSnapshot,
+      commercialSnapshot,
+      fulfilments,
+      fulfilmentItems,
+      packages,
+      packageItems,
+      paymentTransactions,
+      substitutions,
+      refunds,
+      timeline,
+    ] = await Promise.all([
+      dbQuery('SELECT * FROM order_items WHERE order_id = ? AND _deleted = 0 ORDER BY created_at ASC', [order.id]),
+      dbQueryOne('SELECT * FROM order_address_snapshots WHERE order_id = ?', [order.id]),
+      OrderQuoteService.getCommercialSnapshot(order.id, orgId),
+      dbQuery('SELECT * FROM order_fulfilments WHERE order_id = ? AND _deleted = 0', [order.id]),
+      dbQuery('SELECT * FROM order_fulfilment_items WHERE order_id = ? AND _deleted = 0', [order.id]),
+      dbQuery('SELECT * FROM order_packages WHERE order_id = ? AND _deleted = 0', [order.id]),
+      dbQuery('SELECT * FROM order_package_items WHERE order_id = ? AND _deleted = 0', [order.id]),
+      dbQuery('SELECT * FROM payment_transactions WHERE order_id = ? AND _deleted = 0', [order.id]),
+      dbQuery('SELECT * FROM order_substitutions WHERE order_id = ? AND _deleted = 0', [order.id]),
+      dbQuery('SELECT * FROM order_refunds WHERE order_id = ? AND _deleted = 0', [order.id]),
+      OrderEventService.getTimeline(order.id, orgId),
+    ]);
 
     res.json({
       data: {
@@ -404,10 +392,10 @@ ordersRouter.get('/:id', requireAuth, async (req, res, next) => {
 });
 
 // ── 9. POST /api/orders/:id/cancel — Cancel Order ───────────────────────────
-ordersRouter.post('/:id/cancel', requireAuth, async (req, res, next) => {
+ordersRouter.post('/:id/cancel', requireAuth, orderWriteRole, async (req, res, next) => {
   try {
-    const orgId = resolveOrgId(req);
-    const result = OrderLifecycleService.cancelOrder({
+    const orgId = await resolveOrgId(req);
+    const result = await OrderLifecycleService.cancelOrder({
       orderId: req.params.id,
       organizationId: orgId,
       reason: req.body.reason || 'CUSTOMER_REQUEST',
@@ -422,8 +410,8 @@ ordersRouter.post('/:id/cancel', requireAuth, async (req, res, next) => {
 // ── 10. POST /api/orders/:id/reassign — Reassign Fulfilment Store ───────────
 ordersRouter.post('/:id/reassign', requireAuth, requireRole('OWNER', 'SUPER_ADMIN'), async (req, res, next) => {
   try {
-    const orgId = resolveOrgId(req);
-    const result = OrderLifecycleService.reassignFulfilmentStore({
+    const orgId = await resolveOrgId(req);
+    const result = await OrderLifecycleService.reassignFulfilmentStore({
       orderId: req.params.id,
       organizationId: orgId,
       targetStoreId: req.body.target_store_id,
@@ -437,10 +425,10 @@ ordersRouter.post('/:id/reassign', requireAuth, requireRole('OWNER', 'SUPER_ADMI
 });
 
 // ── 11. POST /api/orders/:id/pick/start — Start Picking ───────────────────────
-ordersRouter.post('/:id/pick/start', requireAuth, async (req, res, next) => {
+ordersRouter.post('/:id/pick/start', requireAuth, orderWriteRole, async (req, res, next) => {
   try {
-    const orgId = resolveOrgId(req);
-    OrderPickPackService.startPicking({
+    const orgId = await resolveOrgId(req);
+    await OrderPickPackService.startPicking({
       orderId: req.params.id,
       organizationId: orgId,
       pickerUserId: req.user!.id,
@@ -452,17 +440,42 @@ ordersRouter.post('/:id/pick/start', requireAuth, async (req, res, next) => {
   }
 });
 
+const orderPickItemSchema = z.object({
+  order_item_id: z.string().min(1),
+  barcode: z.string().max(128).optional().default(''),
+  quantity: z.number().int().positive().max(10000).optional().default(1),
+  batch_id: z.string().min(1).optional().nullable(),
+});
+
+const orderShortageSchema = z.object({
+  order_item_id: z.string().min(1),
+  found_quantity: z.number().int().nonnegative().max(10000).optional().default(0),
+  reason: z.string().max(500).optional(),
+});
+
+const orderPickupVerifySchema = z.object({
+  store_id: z.string().optional().nullable(),
+  pickup_code: z.string().trim().min(1).max(64),
+});
+
+const orderSubstituteSchema = z.object({
+  order_item_id: z.string().min(1),
+  suggested_medicine_id: z.string().min(1),
+  reason: z.string().max(500).optional().default('OUT_OF_STOCK'),
+});
+
 // ── 12. POST /api/orders/:id/pick/item — Barcode Scan & Confirm Pick ─────────
-ordersRouter.post('/:id/pick/item', requireAuth, async (req, res, next) => {
+ordersRouter.post('/:id/pick/item', requireAuth, orderWriteRole, async (req, res, next) => {
   try {
-    const orgId = resolveOrgId(req);
-    const result = OrderPickPackService.pickItem({
+    const orgId = await resolveOrgId(req);
+    const parsed = orderPickItemSchema.parse(req.body);
+    const result = await OrderPickPackService.pickItem({
       orderId: req.params.id,
-      orderItemId: req.body.order_item_id,
+      orderItemId: parsed.order_item_id,
       organizationId: orgId,
-      scannedBarcode: req.body.barcode,
-      pickedQuantity: Number(req.body.quantity || 1),
-      pickedBatchId: req.body.batch_id || null,
+      scannedBarcode: parsed.barcode,
+      pickedQuantity: parsed.quantity,
+      pickedBatchId: parsed.batch_id || null,
       pickerUserId: req.user!.id,
     });
     res.json({ data: result });
@@ -472,15 +485,16 @@ ordersRouter.post('/:id/pick/item', requireAuth, async (req, res, next) => {
 });
 
 // ── 13. POST /api/orders/:id/pick/shortage — Record Pick Shortage ────────────
-ordersRouter.post('/:id/pick/shortage', requireAuth, async (req, res, next) => {
+ordersRouter.post('/:id/pick/shortage', requireAuth, orderWriteRole, async (req, res, next) => {
   try {
-    const orgId = resolveOrgId(req);
-    OrderPickPackService.recordShortage({
+    const orgId = await resolveOrgId(req);
+    const parsed = orderShortageSchema.parse(req.body);
+    await OrderPickPackService.recordShortage({
       orderId: req.params.id,
-      orderItemId: req.body.order_item_id,
+      orderItemId: parsed.order_item_id,
       organizationId: orgId,
-      foundQuantity: Number(req.body.found_quantity || 0),
-      reason: req.body.reason,
+      foundQuantity: parsed.found_quantity,
+      reason: parsed.reason,
       pickerUserId: req.user!.id,
     });
     res.json({ success: true, message: 'Shortage recorded' });
@@ -490,10 +504,10 @@ ordersRouter.post('/:id/pick/shortage', requireAuth, async (req, res, next) => {
 });
 
 // ── 14. POST /api/orders/:id/pack — Pack Order & Produce Label ───────────────
-ordersRouter.post('/:id/pack', requireAuth, async (req, res, next) => {
+ordersRouter.post('/:id/pack', requireAuth, orderWriteRole, async (req, res, next) => {
   try {
-    const orgId = resolveOrgId(req);
-    const pkg = OrderPickPackService.packOrder({
+    const orgId = await resolveOrgId(req);
+    const pkg = await OrderPickPackService.packOrder({
       orderId: req.params.id,
       organizationId: orgId,
       packedByUserId: req.user!.id,
@@ -507,13 +521,15 @@ ordersRouter.post('/:id/pack', requireAuth, async (req, res, next) => {
 });
 
 // ── 15. POST /api/orders/:id/pickup/verify — Verify Pickup PIN / QR ─────────
-ordersRouter.post('/:id/pickup/verify', requireAuth, async (req, res, next) => {
+ordersRouter.post('/:id/pickup/verify', requireAuth, orderWriteRole, async (req, res, next) => {
   try {
-    const orgId = resolveOrgId(req);
-    const result = OrderPickupService.verifyPickupCode({
+    const orgId = await resolveOrgId(req);
+    const parsed = orderPickupVerifySchema.parse(req.body);
+    const result = await OrderPickupService.verifyPickupCode({
       orderId: req.params.id,
       organizationId: orgId,
-      pickupCode: req.body.pickup_code,
+      storeId: parsed.store_id || (req.headers['x-store-id'] as string) || null,
+      pickupCode: parsed.pickup_code,
       verifiedByUserId: req.user!.id,
     });
     res.json({ data: result });
@@ -523,17 +539,33 @@ ordersRouter.post('/:id/pickup/verify', requireAuth, async (req, res, next) => {
 });
 
 // ── 16. POST /api/orders/:id/complete-pickup — Order to Sale Conversion ─────
-ordersRouter.post('/:id/complete-pickup', requireAuth, async (req, res, next) => {
+ordersRouter.post('/:id/complete-pickup', requireAuth, orderWriteRole, enforcePlan, async (req, res, next) => {
   try {
-    const orgId = resolveOrgId(req);
-    const result = OrderToSaleConverter.convertToSale({
+    const orgId = await resolveOrgId(req);
+    const result = await OrderToSaleConverter.convertToSale({
       orderId: req.params.id,
       organizationId: orgId,
       storeId: req.body.store_id || (req.headers['x-store-id'] as string) || null,
       counterId: req.body.counter_id || (req.headers['x-counter-id'] as string) || null,
       terminalId: req.body.terminal_id || (req.headers['x-terminal-id'] as string) || null,
       servedByUserId: req.user!.id,
-      payments: req.body.payments || [],
+      payments: Array.isArray(req.body.payments) ? req.body.payments : [],
+    });
+    res.json({ data: result });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// ── 16b. POST /api/orders/:id/verify-prescription — Resume PRESCRIPTION_PENDING ─
+ordersRouter.post('/:id/verify-prescription', requireAuth, clinicalRole, async (req, res, next) => {
+  try {
+    const orgId = await resolveOrgId(req);
+    const result = await OrderLifecycleService.resumeAfterPrescriptionVerification({
+      orderId: req.params.id,
+      organizationId: orgId,
+      verifiedByUserId: req.user!.id,
+      prescriptionId: typeof req.body?.prescription_id === 'string' ? req.body.prescription_id : undefined,
     });
     res.json({ data: result });
   } catch (err) {
@@ -542,15 +574,16 @@ ordersRouter.post('/:id/complete-pickup', requireAuth, async (req, res, next) =>
 });
 
 // ── 17. POST /api/orders/:id/substitute — Request Substitution ───────────────
-ordersRouter.post('/:id/substitute', requireAuth, async (req, res, next) => {
+ordersRouter.post('/:id/substitute', requireAuth, clinicalRole, async (req, res, next) => {
   try {
-    const orgId = resolveOrgId(req);
-    const sub = OrderSubstitutionService.requestSubstitution({
+    const orgId = await resolveOrgId(req);
+    const parsed = orderSubstituteSchema.parse(req.body);
+    const sub = await OrderSubstitutionService.requestSubstitution({
       orderId: req.params.id,
-      orderItemId: req.body.order_item_id,
+      orderItemId: parsed.order_item_id,
       organizationId: orgId,
-      suggestedMedicineId: req.body.suggested_medicine_id,
-      reason: req.body.reason || 'OUT_OF_STOCK',
+      suggestedMedicineId: parsed.suggested_medicine_id,
+      reason: parsed.reason,
       requestedByUserId: req.user!.id,
     });
     res.status(201).json({ data: sub });
@@ -560,10 +593,10 @@ ordersRouter.post('/:id/substitute', requireAuth, async (req, res, next) => {
 });
 
 // ── 18. POST /api/orders/substitutions/:subId/approve — Approve Substitution ──
-ordersRouter.post('/substitutions/:subId/approve', requireAuth, async (req, res, next) => {
+ordersRouter.post('/substitutions/:subId/approve', requireAuth, clinicalRole, async (req, res, next) => {
   try {
-    const orgId = resolveOrgId(req);
-    const result = OrderSubstitutionService.approveSubstitution({
+    const orgId = await resolveOrgId(req);
+    const result = await OrderSubstitutionService.approveSubstitution({
       substitutionId: req.params.subId,
       organizationId: orgId,
       approvedByUserId: req.user!.id,
@@ -579,8 +612,8 @@ ordersRouter.post('/substitutions/:subId/approve', requireAuth, async (req, res,
 // ── 19. POST /api/orders/repeat/:sourceId — Evaluate Repeat Order ────────────
 ordersRouter.post('/repeat/:sourceId', requireAuth, async (req, res, next) => {
   try {
-    const orgId = resolveOrgId(req);
-    const result = RepeatOrderService.evaluateRepeatOrder({
+    const orgId = await resolveOrgId(req);
+    const result = await RepeatOrderService.evaluateRepeatOrder({
       sourceId: req.params.sourceId,
       organizationId: orgId,
       storeId: (req.query.store_id as string) || null,
@@ -591,13 +624,41 @@ ordersRouter.post('/repeat/:sourceId', requireAuth, async (req, res, next) => {
   }
 });
 
+export function signOrderTrackingToken(orderIdOrNumber: string): string {
+  return signShareToken('order-tracking', orderIdOrNumber);
+}
+
+function verifyOrderTrackingToken(orderIdOrNumber: string, token: unknown): boolean {
+  return verifyShareToken('order-tracking', orderIdOrNumber, token);
+}
+
 // ── 20. GET /api/orders/:id/tracking — Customer Tracking Timeline ───────────
 ordersRouter.get('/:id/tracking', async (req, res, next) => {
   try {
     const orderId = req.params.id;
-    const order: any = localDb
-      .prepare('SELECT id, order_number, status, fulfilment_type, placed_at, ready_at, completed_at FROM orders WHERE id = ? OR order_number = ?')
-      .get(orderId, orderId);
+    const hasValidShareToken = verifyOrderTrackingToken(orderId, req.query.t);
+
+    if (!hasValidShareToken) {
+      // Authenticate caller and verify organization ownership when tracking without signed share token
+      await new Promise<void>((resolve, reject) => {
+        requireAuth(req, res, (err?: any) => {
+          if (err) reject(err);
+          else if (!req.user) reject(new AppError(401, 'Tracking token or authentication required', 'UNAUTHORIZED'));
+          else resolve();
+        });
+      });
+      if (res.headersSent) return;
+    }
+
+    const order: any = hasValidShareToken
+        ? await dbQueryOne(
+            'SELECT id, organization_id, order_number, status, fulfilment_type, placed_at, ready_at, completed_at FROM orders WHERE (id = ? OR order_number = ?) AND _deleted = 0 LIMIT 1',
+            [orderId, orderId],
+          )
+        : await dbQueryOne(
+            'SELECT id, organization_id, order_number, status, fulfilment_type, placed_at, ready_at, completed_at FROM orders WHERE (id = ? OR order_number = ?) AND organization_id = ? AND _deleted = 0 LIMIT 1',
+            [orderId, orderId, await resolveOrgId(req)],
+          );
 
     if (!order) {
       throw new AppError(404, 'Order not found', 'ORDER_NOT_FOUND');
@@ -625,8 +686,8 @@ ordersRouter.get('/:id/tracking', async (req, res, next) => {
 // ── 21. GET /api/orders/customers/:customerId/addresses — Customer Addresses ──
 ordersRouter.get('/customers/:customerId/addresses', requireAuth, async (req, res, next) => {
   try {
-    const orgId = resolveOrgId(req);
-    const addresses = CustomerAddressService.getCustomerAddresses(orgId, req.params.customerId);
+    const orgId = await resolveOrgId(req);
+    const addresses = await CustomerAddressService.getCustomerAddresses(orgId, req.params.customerId);
     res.json({ data: addresses });
   } catch (err) {
     next(err);
@@ -634,10 +695,10 @@ ordersRouter.get('/customers/:customerId/addresses', requireAuth, async (req, re
 });
 
 // ── 22. POST /api/orders/customers/:customerId/addresses — Save Address ──────
-ordersRouter.post('/customers/:customerId/addresses', requireAuth, async (req, res, next) => {
+ordersRouter.post('/customers/:customerId/addresses', requireAuth, orderWriteRole, async (req, res, next) => {
   try {
-    const orgId = resolveOrgId(req);
-    const addr = CustomerAddressService.saveAddress({
+    const orgId = await resolveOrgId(req);
+    const addr = await CustomerAddressService.saveAddress({
       id: req.body.id,
       organizationId: orgId,
       customerId: req.params.customerId,

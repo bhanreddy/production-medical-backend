@@ -1,7 +1,7 @@
-import { queryRaw } from "../lib/postgresDb";
+import { dbQuery, isPostgresActive } from "../lib/repo";
 import { AppError } from "../lib/appError";
 
-/** Legacy cloud documents must reference cloud locations, not embedded-only IDs. */
+/** Resolve organization, store, counter, and terminal context for a clinic across PG or SQLite. */
 export async function resolveCloudStoreContext(
   clinicId: string,
   requested: {
@@ -10,8 +10,9 @@ export async function resolveCloudStoreContext(
     terminal_id?: string | null;
   },
 ) {
-  const stores = await queryRaw<{ id: string; organization_id: string }>(
-    "SELECT id, organization_id FROM stores WHERE clinic_id = ? AND deleted_at IS NULL ORDER BY created_at ASC",
+  const activeFilter = isPostgresActive() ? "deleted_at IS NULL" : "_deleted = 0";
+  const stores = await dbQuery<{ id: string; organization_id: string }>(
+    `SELECT id, organization_id FROM stores WHERE clinic_id = ? AND ${activeFilter} ORDER BY created_at ASC`,
     [clinicId],
   );
   const store = requested.store_id
@@ -26,8 +27,8 @@ export async function resolveCloudStoreContext(
     counterId &&
     (!storeId ||
       !(
-        await queryRaw(
-          "SELECT id FROM counters WHERE id = ? AND store_id = ? AND deleted_at IS NULL",
+        await dbQuery(
+          `SELECT id FROM counters WHERE id = ? AND store_id = ? AND ${activeFilter}`,
           [counterId, storeId],
         )
       ).length)
@@ -37,8 +38,8 @@ export async function resolveCloudStoreContext(
     terminalId &&
     (!storeId ||
       !(
-        await queryRaw(
-          "SELECT id FROM terminals WHERE id = ? AND store_id = ? AND deleted_at IS NULL",
+        await dbQuery(
+          `SELECT id FROM terminals WHERE id = ? AND store_id = ? AND ${activeFilter}`,
           [terminalId, storeId],
         )
       ).length)

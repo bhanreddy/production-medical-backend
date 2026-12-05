@@ -23,7 +23,13 @@ export async function sendPushNotifications(messages: PushMessage[]): Promise<vo
         'Accept-Encoding': 'gzip, deflate',
       },
       body: JSON.stringify(chunk),
+      signal: AbortSignal.timeout(10_000),
     })
+
+    if (!response.ok) {
+      console.error(`Expo push API error ${response.status} ${response.statusText}`)
+      continue
+    }
 
     const result = await response.json()
 

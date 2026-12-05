@@ -1,7 +1,7 @@
-import { localDb } from '../local-db';
-import { localMutate } from '../lib/localMutate';
 import { v4 as uuidv4 } from 'uuid';
 import { AppError } from '../lib/appError';
+import { dbMutate, dbQuery, dbQueryOne, withDbTransaction } from '../lib/repo';
+import { businessDate } from '../lib/businessDate';
 
 export interface ParkSaleParams {
   organizationId: string;
@@ -17,27 +17,44 @@ export interface ParkSaleParams {
   expiresInMinutes?: number;
 }
 
+function parseJsonSafe(val: unknown): any {
+  if (typeof val !== 'string') return val;
+  try {
+    return JSON.parse(val);
+  } catch {
+    return {};
+  }
+}
+
 export class ParkedSalesService {
   /**
-   * Generates next sequential park token for store (e.g., P101, P102)
+   * Generates next sequential park token for store atomically inside transaction.
    */
-  private static generateToken(storeId: string): string {
-    const todayStr = new Date().toISOString().split('T')[0];
-    const countRow: any = localDb
-      .prepare(
-        `SELECT COUNT(*) as cnt FROM parked_sales 
-         WHERE store_id = ? AND created_at >= ?`
+  private static async generateToken(storeId: string): Promise<string> {
+    const todayStr = businessDate(new Date(), 'Asia/Kolkata');
+    const countRow = await dbQueryOne<{ cnt?: number }>(
+      `SELECT COUNT(*) AS cnt FROM parked_sales
+       WHERE store_id = ? AND created_at >= ?`,
+      [storeId, `${todayStr}T00:00:00+05:30`],
+    );
+    let seq = Number(countRow?.cnt || 0) + 1;
+    let candidate = `P${String(seq).padStart(3, '0')}`;
+    while (
+      await dbQueryOne(
+        "SELECT id FROM parked_sales WHERE store_id = ? AND park_token = ? AND status = 'PARKED' AND _deleted = 0 LIMIT 1",
+        [storeId, candidate],
       )
-      .get(storeId, todayStr);
-
-    const seq = (countRow?.cnt || 0) + 1;
-    return `P${String(seq).padStart(3, '0')}`;
+    ) {
+      seq += 1;
+      candidate = `P${String(seq).padStart(3, '0')}`;
+    }
+    return candidate;
   }
 
   /**
-   * Parks an active transaction
+   * Parks an active transaction.
    */
-  static parkSale(params: ParkSaleParams) {
+  static async parkSale(params: ParkSaleParams) {
     const {
       organizationId,
       storeId,
@@ -49,143 +66,166 @@ export class ParkedSalesService {
       customerSnapshot = {},
       totalsSnapshot = {},
       notes = '',
-      expiresInMinutes = 1440, // 24 hours
+      expiresInMinutes = 1440,
     } = params;
 
-    const id = uuidv4();
-    const token = this.generateToken(storeId);
-    const now = new Date();
-    const expiresAt = new Date(now.getTime() + expiresInMinutes * 60 * 1000).toISOString();
+    return await withDbTransaction(async () => {
+      const id = uuidv4();
+      const token = await this.generateToken(storeId);
+      const now = new Date();
+      const expiresAt = new Date(now.getTime() + expiresInMinutes * 60 * 1000).toISOString();
 
-    const record = localMutate({
-      table: 'parked_sales',
-      operation: 'INSERT',
-      data: {
-        id,
-        _local_id: id,
-        organization_id: organizationId,
-        store_id: storeId,
-        counter_id: counterId,
-        terminal_id: terminalId,
-        cashier_id: cashierId,
-        customer_id: customerId,
+      const record = await dbMutate({
+        table: 'parked_sales',
+        operation: 'INSERT',
+        data: {
+          id,
+          _local_id: id,
+          organization_id: organizationId,
+          store_id: storeId,
+          counter_id: counterId,
+          terminal_id: terminalId,
+          cashier_id: cashierId,
+          customer_id: customerId,
+          park_token: token,
+          cart_snapshot: typeof cartSnapshot === 'string' ? cartSnapshot : JSON.stringify(cartSnapshot),
+          customer_snapshot: typeof customerSnapshot === 'string' ? customerSnapshot : JSON.stringify(customerSnapshot),
+          totals_snapshot: typeof totalsSnapshot === 'string' ? totalsSnapshot : JSON.stringify(totalsSnapshot),
+          notes,
+          status: 'PARKED',
+          expires_at: expiresAt,
+        },
+      });
+
+      return {
+        ...record,
         park_token: token,
-        cart_snapshot: typeof cartSnapshot === 'string' ? cartSnapshot : JSON.stringify(cartSnapshot),
-        customer_snapshot: typeof customerSnapshot === 'string' ? customerSnapshot : JSON.stringify(customerSnapshot),
-        totals_snapshot: typeof totalsSnapshot === 'string' ? totalsSnapshot : JSON.stringify(totalsSnapshot),
-        notes,
-        status: 'PARKED',
         expires_at: expiresAt,
-      },
+      };
     });
-
-    return {
-      ...record,
-      park_token: token,
-      expires_at: expiresAt,
-    };
   }
 
   /**
-   * Lists active parked sales for a store
+   * Lists active parked sales for a store.
    */
-  static listParked(storeId: string) {
+  static async listParked(storeId: string, organizationId: string) {
+    if (!organizationId) throw new AppError(400, 'Organization scope is required', 'ORG_REQUIRED');
     const nowIso = new Date().toISOString();
-    const rows: any[] = localDb
-      .prepare(
-        `SELECT * FROM parked_sales 
-         WHERE store_id = ? AND status = 'PARKED' AND expires_at > ? AND _deleted = 0
-         ORDER BY created_at DESC`
-      )
-      .all(storeId, nowIso);
+    const rows = await dbQuery<any>(
+      `SELECT * FROM parked_sales
+       WHERE store_id = ? AND organization_id = ? AND status = 'PARKED' AND expires_at > ? AND _deleted = 0
+       ORDER BY created_at DESC`,
+      [storeId, organizationId, nowIso],
+    );
 
-    return rows.map(r => ({
+    return rows.map((r) => ({
       ...r,
-      cart_snapshot: typeof r.cart_snapshot === 'string' ? JSON.parse(r.cart_snapshot) : r.cart_snapshot,
-      customer_snapshot: typeof r.customer_snapshot === 'string' ? JSON.parse(r.customer_snapshot) : r.customer_snapshot,
-      totals_snapshot: typeof r.totals_snapshot === 'string' ? JSON.parse(r.totals_snapshot) : r.totals_snapshot,
+      cart_snapshot: parseJsonSafe(r.cart_snapshot),
+      customer_snapshot: parseJsonSafe(r.customer_snapshot),
+      totals_snapshot: parseJsonSafe(r.totals_snapshot),
     }));
   }
 
   /**
-   * Resumes a parked sale (supports cross-counter recall in the same store)
+   * Resumes a parked sale atomically (supports cross-counter recall in the same store).
    */
-  static resumeParked(params: {
+  static async resumeParked(params: {
     parkedId: string;
     storeId: string;
+    organizationId: string;
     resumingCounterId?: string | null;
     resumingTerminalId?: string | null;
     resumingUserId: string;
   }) {
-    const { parkedId, storeId, resumingCounterId = null, resumingTerminalId = null, resumingUserId } = params;
+    const {
+      parkedId,
+      storeId,
+      organizationId,
+      resumingCounterId = null,
+      resumingTerminalId = null,
+      resumingUserId,
+    } = params;
+    if (!organizationId) throw new AppError(400, 'Organization scope is required', 'ORG_REQUIRED');
 
-    const row: any = localDb
-      .prepare('SELECT * FROM parked_sales WHERE (id = ? OR _local_id = ? OR park_token = ?) AND store_id = ? AND _deleted = 0')
-      .get(parkedId, parkedId, parkedId, storeId);
+    return await withDbTransaction(async () => {
+      const row = await dbQueryOne<any>(
+        `SELECT * FROM parked_sales
+         WHERE (id = ? OR _local_id = ? OR park_token = ?) AND store_id = ? AND organization_id = ? AND _deleted = 0
+         ORDER BY CASE WHEN status = 'PARKED' THEN 0 ELSE 1 END, created_at DESC
+         LIMIT 1 FOR UPDATE`,
+        [parkedId, parkedId, parkedId, storeId, organizationId],
+      );
 
-    if (!row) {
-      throw new AppError(404, `Parked bill not found in this store: ${parkedId}`, 'PARKED_BILL_NOT_FOUND');
-    }
+      if (!row) {
+        throw new AppError(404, `Parked bill not found in this store: ${parkedId}`, 'PARKED_BILL_NOT_FOUND');
+      }
 
-    if (row.status !== 'PARKED') {
-      throw new AppError(400, `Parked bill is already ${row.status}`, 'PARKED_BILL_NOT_ACTIVE');
-    }
+      if (row.status !== 'PARKED') {
+        throw new AppError(400, `Parked bill is already ${row.status}`, 'PARKED_BILL_NOT_ACTIVE');
+      }
 
-    const nowIso = new Date().toISOString();
-    if (row.expires_at && row.expires_at < nowIso) {
-      localMutate({
+      const nowIso = new Date().toISOString();
+      if (row.expires_at && new Date(row.expires_at).toISOString() < nowIso) {
+        await dbMutate({
+          table: 'parked_sales',
+          operation: 'UPDATE',
+          data: {
+            _local_id: row._local_id || row.id,
+            status: 'EXPIRED',
+          },
+          whereScope: { organization_id: organizationId },
+        });
+        throw new AppError(400, 'Parked bill has expired', 'PARKED_BILL_EXPIRED');
+      }
+
+      await dbMutate({
         table: 'parked_sales',
         operation: 'UPDATE',
         data: {
           _local_id: row._local_id || row.id,
-          status: 'EXPIRED',
+          status: 'RESUMED',
+          resumed_at: nowIso,
+          resumed_counter_id: resumingCounterId,
+          resumed_terminal_id: resumingTerminalId,
+          resumed_by: resumingUserId,
         },
+        whereScope: { organization_id: organizationId },
       });
-      throw new AppError(400, 'Parked bill has expired', 'PARKED_BILL_EXPIRED');
-    }
 
-    // Mark as resumed
-    localMutate({
-      table: 'parked_sales',
-      operation: 'UPDATE',
-      data: {
-        _local_id: row._local_id || row.id,
-        status: 'RESUMED',
-        resumed_at: nowIso,
-        resumed_counter_id: resumingCounterId,
-        resumed_terminal_id: resumingTerminalId,
-        resumed_by: resumingUserId,
-      },
+      return {
+        id: row.id || row._local_id,
+        park_token: row.park_token,
+        cart_snapshot: parseJsonSafe(row.cart_snapshot),
+        customer_snapshot: parseJsonSafe(row.customer_snapshot),
+        totals_snapshot: parseJsonSafe(row.totals_snapshot),
+        original_counter_id: row.counter_id,
+        original_cashier_id: row.cashier_id,
+      };
     });
-
-    return {
-      id: row.id || row._local_id,
-      park_token: row.park_token,
-      cart_snapshot: typeof row.cart_snapshot === 'string' ? JSON.parse(row.cart_snapshot) : row.cart_snapshot,
-      customer_snapshot: typeof row.customer_snapshot === 'string' ? JSON.parse(row.customer_snapshot) : row.customer_snapshot,
-      totals_snapshot: typeof row.totals_snapshot === 'string' ? JSON.parse(row.totals_snapshot) : row.totals_snapshot,
-      original_counter_id: row.counter_id,
-      original_cashier_id: row.cashier_id,
-    };
   }
 
   /**
-   * Cancels a parked sale
+   * Cancels a parked sale safely within store/organization scope.
    */
-  static cancelParked(parkedId: string, storeId: string) {
-    const row: any = localDb
-      .prepare('SELECT * FROM parked_sales WHERE (id = ? OR _local_id = ?) AND store_id = ?')
-      .get(parkedId, parkedId, storeId);
+  static async cancelParked(parkedId: string, storeId: string, organizationId: string) {
+    if (!organizationId) throw new AppError(400, 'Organization scope is required', 'ORG_REQUIRED');
+    const row = await dbQueryOne<any>(
+      `SELECT * FROM parked_sales
+       WHERE (id = ? OR _local_id = ?) AND store_id = ? AND organization_id = ? AND _deleted = 0
+       LIMIT 1`,
+      [parkedId, parkedId, storeId, organizationId],
+    );
 
     if (!row) throw new AppError(404, 'Parked bill not found', 'PARKED_BILL_NOT_FOUND');
 
-    localMutate({
+    await dbMutate({
       table: 'parked_sales',
       operation: 'UPDATE',
       data: {
         _local_id: row._local_id || row.id,
         status: 'CANCELLED',
       },
+      whereScope: { organization_id: organizationId },
     });
 
     return { success: true };

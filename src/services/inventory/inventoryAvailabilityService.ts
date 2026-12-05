@@ -1,6 +1,7 @@
 // inventoryAvailabilityService.ts — Centralized Inventory Availability Service
 import { AppError } from '../../lib/appError';
-import { localDb } from '../../local-db';
+import { dbQuery, dbQueryOne } from '../../lib/repo';
+import { businessDate } from '../../lib/businessDate';
 import {
   InventoryAvailabilityResult,
   BatchAvailabilitySummary,
@@ -9,11 +10,14 @@ import {
 import { LocationType } from '../../domain/units';
 import { InventoryPositionService } from '../inventoryPosition';
 
+function normalizeDateStr(value: Date | string | null | undefined): string {
+  if (!value) return '';
+  if (value instanceof Date) return value.toISOString().split('T')[0];
+  return String(value).slice(0, 10);
+}
+
 export class InventoryAvailabilityService {
-  /**
-   * Check inventory availability for a medicine at a specific location
-   */
-  static getAvailability(params: {
+  static async getAvailability(params: {
     organizationId: string;
     medicineId: string;
     locationType: LocationType;
@@ -21,7 +25,7 @@ export class InventoryAvailabilityService {
     warehouseId?: string | null;
     batchId?: string | null;
     requestedQuantity?: number;
-  }): InventoryAvailabilityResult {
+  }): Promise<InventoryAvailabilityResult> {
     const {
       organizationId,
       medicineId,
@@ -32,64 +36,72 @@ export class InventoryAvailabilityService {
       requestedQuantity = 0,
     } = params;
 
-    const medRow: any = localDb
-      .prepare('SELECT id, name FROM medicines WHERE (id = ? OR _local_id = ?) AND organization_id = ? AND _deleted = 0')
-      .get(medicineId, medicineId, organizationId);
+    const medOrgScope = `(organization_id = ? OR (organization_id IS NULL AND clinic_id IN (SELECT clinic_id FROM stores WHERE organization_id = ? AND _deleted = 0)))`;
+    const medRow = await dbQueryOne<{ id: string; name: string }>(
+      `SELECT id, name FROM medicines WHERE (id = ? OR _local_id = ?) AND ${medOrgScope} AND _deleted = 0 LIMIT 1`,
+      [medicineId, medicineId, organizationId, organizationId],
+    );
 
     if (!medRow) throw new AppError(404, 'Medicine not found');
     const medicineName = medRow.name;
     const targetId = locationType === 'STORE' ? storeId : warehouseId;
     const locationCol = locationType === 'STORE' ? 'store_id' : 'warehouse_id';
 
-    // Retrieve active recalls affecting this medicine or batches
-    const activeRecalls: any[] = localDb
-      .prepare(
-        `SELECT product_id, batch_id FROM product_recalls 
-         WHERE organization_id = ? AND status = 'ACTIVE' AND (product_id = ? OR product_id = ?)`
-      )
-      .all(organizationId, medicineId, medicineId);
-
-    const isProductRecalled = activeRecalls.some(
-      (r) => !r.batch_id || r.batch_id === null
-    );
-    const recalledBatchIds = new Set(
-      activeRecalls.map((r) => r.batch_id).filter(Boolean)
+    const activeRecalls = await dbQuery<any>(
+      `SELECT product_id, batch_id FROM product_recalls
+       WHERE organization_id = ? AND status = 'ACTIVE' AND product_id = ? AND _deleted = 0`,
+      [organizationId, medRow.id],
     );
 
-    // Retrieve batches for this medicine
+    const isProductRecalled = activeRecalls.some((r) => !r.batch_id);
+    const recalledBatchIds = new Set(activeRecalls.map((r) => r.batch_id).filter(Boolean));
+
+    const storeMatchExpr =
+      locationType === 'STORE' && storeId
+        ? 'mb.store_id = ? OR mb.store_id IS NULL'
+        : 'mb.store_id IS NULL';
+
     let batchQuery = `
-      SELECT mb.*, 
-             COALESCE(ip.quantity_on_hand, (CASE WHEN mb.store_id = ? OR (? IS NULL AND mb.store_id IS NULL) THEN mb.quantity_remaining ELSE 0 END)) as pos_on_hand,
-             COALESCE(ip.quantity_available, (CASE WHEN mb.store_id = ? OR (? IS NULL AND mb.store_id IS NULL) THEN mb.quantity_remaining ELSE 0 END)) as pos_available,
-             COALESCE(ip.quantity_reserved, 0) as pos_reserved,
-             COALESCE(ip.quantity_quarantined, 0) as pos_quarantined,
-             COALESCE(ip.quantity_damaged, 0) as pos_damaged,
-             COALESCE(ip.quantity_recalled, 0) as pos_recalled,
-             COALESCE(ip.quantity_in_transit, 0) as pos_in_transit,
-             COALESCE(ip.quantity_on_hold, 0) as pos_on_hold,
-             COALESCE(ip.quantity_stocktake_locked, 0) as pos_stocktake_locked
+      SELECT mb.*,
+             COALESCE(ip.quantity_on_hand, (CASE WHEN ${storeMatchExpr} THEN mb.quantity_remaining ELSE 0 END)) AS pos_on_hand,
+             COALESCE(ip.quantity_available, (CASE WHEN ${storeMatchExpr} THEN mb.quantity_remaining ELSE 0 END)) AS pos_available,
+             COALESCE(ip.quantity_reserved, 0) AS pos_reserved,
+             COALESCE(ip.quantity_quarantined, 0) AS pos_quarantined,
+             COALESCE(ip.quantity_damaged, 0) AS pos_damaged,
+             COALESCE(ip.quantity_recalled, 0) AS pos_recalled,
+             COALESCE(ip.quantity_in_transit, 0) AS pos_in_transit,
+             COALESCE(ip.quantity_on_hold, 0) AS pos_on_hold,
+             COALESCE(ip.quantity_stocktake_locked, 0) AS pos_stocktake_locked
       FROM medicine_batches mb
-      LEFT JOIN inventory_positions ip 
-        ON ip.batch_id = mb.id 
-        AND ip.organization_id = ? 
-        AND ip.location_type = ? 
+      LEFT JOIN inventory_positions ip
+        ON ip.batch_id = mb.id
+        AND ip.organization_id = ?
+        AND ip.location_type = ?
         AND ${targetId ? `ip.${locationCol} = ?` : `ip.${locationCol} IS NULL`}
-      WHERE mb.medicine_id = ? AND (mb.organization_id = ? OR mb.organization_id IS NULL) AND (mb._deleted = 0 OR mb._deleted IS NULL) AND (mb.is_disposed = 0 OR mb.is_disposed IS NULL)
+        AND ip._deleted = 0
+      WHERE mb.medicine_id = ?
+        AND (mb.organization_id = ? OR (mb.organization_id IS NULL AND mb.clinic_id IN (SELECT clinic_id FROM stores WHERE organization_id = ? AND _deleted = 0)))
+        AND mb._deleted = 0
+        AND (mb.is_disposed = 0 OR mb.is_disposed IS NULL)
     `;
 
-    const queryParams: any[] = targetId
-      ? [targetId, targetId, targetId, targetId, organizationId, locationType, targetId, medRow.id, organizationId]
-      : [null, null, null, null, organizationId, locationType, medRow.id, organizationId];
+    const queryParams: any[] = [];
+    if (locationType === 'STORE' && storeId) {
+      queryParams.push(storeId, storeId);
+    }
+    queryParams.push(organizationId, locationType);
+    if (targetId) queryParams.push(targetId);
+    queryParams.push(medRow.id, organizationId, organizationId);
 
     if (batchId) {
-      batchQuery += ` AND (mb.id = ? OR mb._local_id = ?)`;
+      batchQuery += ' AND (mb.id = ? OR mb._local_id = ?)';
       queryParams.push(batchId, batchId);
     }
 
-    batchQuery += ` ORDER BY mb.expiry_date ASC`;
+    batchQuery += ' ORDER BY mb.expiry_date ASC';
 
-    const rawBatches: any[] = localDb.prepare(batchQuery).all(...queryParams);
-    const todayStr = new Date().toISOString().split('T')[0];
+    const rawBatches = await dbQuery<any>(batchQuery, queryParams);
+    const todayStr = businessDate(new Date(), 'Asia/Kolkata');
 
     const batches: BatchAvailabilitySummary[] = [];
     const sellableBatches: BatchAvailabilitySummary[] = [];
@@ -111,13 +123,13 @@ export class InventoryAvailabilityService {
       const onHold = Number(b.pos_on_hold || 0);
       const stocktakeLocked = Number(b.pos_stocktake_locked || 0);
 
-      const isExpired = b.expiry_date ? String(b.expiry_date) < todayStr : false;
+      const expStr = normalizeDateStr(b.expiry_date);
+      const isExpired = expStr ? expStr < todayStr : false;
       const isRecalled = isProductRecalled || recalledBatchIds.has(b.id) || recalled > 0;
       const isQuarantined = quarantined > 0;
       const isDamaged = damaged > 0;
       const isStocktakeLocked = stocktakeLocked > 0;
 
-      // Available calculation
       const calculatedAvailable = InventoryPositionService.calcAvailable(
         onHand,
         reserved,
@@ -125,10 +137,9 @@ export class InventoryAvailabilityService {
         damaged,
         recalled,
         onHold,
-        stocktakeLocked
+        stocktakeLocked,
       );
 
-      // If expired, available stock for selling is 0
       const effectiveAvailable = isExpired || isRecalled ? 0 : calculatedAvailable;
       const blockedUnits = onHand - effectiveAvailable - reserved;
 
@@ -138,14 +149,14 @@ export class InventoryAvailabilityService {
       totalBlocked += Math.max(0, blockedUnits);
       totalInTransit += inTransit;
 
-      if (!nearestExpiryDate && b.expiry_date && !isExpired) {
-        nearestExpiryDate = b.expiry_date;
+      if (!nearestExpiryDate && expStr && !isExpired) {
+        nearestExpiryDate = expStr;
       }
 
       const summary: BatchAvailabilitySummary = {
         batchId: b.id || b._local_id,
         batchNumber: b.batch_number || 'UNKNOWN',
-        expiryDate: b.expiry_date || '',
+        expiryDate: expStr,
         quantityOnHand: onHand,
         quantityAvailable: effectiveAvailable,
         quantityReserved: reserved,
@@ -165,10 +176,9 @@ export class InventoryAvailabilityService {
       }
     }
 
-    // Determine state
     let stockState: InventoryState = 'AVAILABLE';
     if (totalOnHand === 0) {
-      stockState = 'AVAILABLE'; // 0 stock
+      stockState = 'AVAILABLE';
     } else if (totalAvailable === 0) {
       if (isProductRecalled || batches.every((b) => b.isRecalled)) {
         stockState = 'RECALLED';
@@ -187,7 +197,7 @@ export class InventoryAvailabilityService {
 
     if (requestedQuantity > 0 && totalAvailable < requestedQuantity) {
       warnings.push(
-        `Insufficient available stock for '${medicineName}'. Requested: ${requestedQuantity}, Available: ${totalAvailable}`
+        `Insufficient available stock for '${medicineName}'. Requested: ${requestedQuantity}, Available: ${totalAvailable}`,
       );
     }
 
@@ -215,14 +225,11 @@ export class InventoryAvailabilityService {
     };
   }
 
-  /**
-   * Search cross-store availability for a product across other stores/warehouses in the organization
-   */
-  static getCrossLocationAvailability(params: {
+  static async getCrossLocationAvailability(params: {
     organizationId: string;
     medicineId: string;
     currentStoreId?: string | null;
-  }): {
+  }): Promise<{
     currentStoreAvailable: number;
     otherLocations: {
       locationType: 'STORE' | 'WAREHOUSE';
@@ -232,12 +239,12 @@ export class InventoryAvailabilityService {
       availableUnits: number;
       onHandUnits: number;
     }[];
-  } {
+  }> {
     const { organizationId, medicineId, currentStoreId = null } = params;
 
     let currentStoreAvailable = 0;
     if (currentStoreId) {
-      const cur = this.getAvailability({
+      const cur = await this.getAvailability({
         organizationId,
         medicineId,
         locationType: 'STORE',
@@ -248,16 +255,14 @@ export class InventoryAvailabilityService {
 
     const otherLocations: any[] = [];
 
-    // Other Stores
-    const stores: any[] = localDb
-      .prepare(
-        `SELECT id, store_code, name FROM stores 
-         WHERE organization_id = ? ${currentStoreId ? 'AND id != ?' : ''}`
-      )
-      .all(...(currentStoreId ? [organizationId, currentStoreId] : [organizationId]));
+    const stores = await dbQuery<any>(
+      `SELECT id, store_code, name FROM stores
+       WHERE organization_id = ? ${currentStoreId ? 'AND id != ?' : ''} AND _deleted = 0`,
+      currentStoreId ? [organizationId, currentStoreId] : [organizationId],
+    );
 
     for (const s of stores) {
-      const avail = this.getAvailability({
+      const avail = await this.getAvailability({
         organizationId,
         medicineId,
         locationType: 'STORE',
@@ -275,13 +280,13 @@ export class InventoryAvailabilityService {
       }
     }
 
-    // Warehouses
-    const warehouses: any[] = localDb
-      .prepare('SELECT id, warehouse_code, name FROM warehouses WHERE organization_id = ?')
-      .all(organizationId);
+    const warehouses = await dbQuery<any>(
+      'SELECT id, warehouse_code, name FROM warehouses WHERE organization_id = ? AND _deleted = 0',
+      [organizationId],
+    );
 
     for (const w of warehouses) {
-      const avail = this.getAvailability({
+      const avail = await this.getAvailability({
         organizationId,
         medicineId,
         locationType: 'WAREHOUSE',

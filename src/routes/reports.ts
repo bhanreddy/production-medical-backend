@@ -7,7 +7,9 @@ import {
 } from "../lib/postgresDb";
 import { Router } from "express";
 import { Money } from "../lib/money";
+import { logger } from "../lib/logger";
 import { requireAuth } from "../middleware/auth";
+import { requireRole } from "../middleware/rbac";
 
 import { buildGstr1Payload, SaleRowForGstr1 } from "../services/gstr1Builder";
 import { computeCogs } from "../lib/cogsQuery";
@@ -53,7 +55,7 @@ reportsRouter.get("/dashboard", requireAuth, async (req, res, next) => {
        ),
        counted AS (
          SELECT day,
-           COALESCE(SUM(CASE WHEN s.is_return THEN -s.net_amount ELSE s.net_amount END), 0) AS revenue,
+           COALESCE(SUM(CASE WHEN COALESCE(s.is_return, false) THEN -ABS(s.net_amount) ELSE s.net_amount END), 0) AS revenue,
            COUNT(s.id) FILTER (WHERE NOT COALESCE(s.is_return, false))::int AS bills
          FROM days
          LEFT JOIN sales s ON s.clinic_id = ?
@@ -163,7 +165,7 @@ reportsRouter.get("/dashboard", requireAuth, async (req, res, next) => {
       },
     });
   } catch (err) {
-    console.error("DASHBOARD ERROR:", err);
+    logger.error("DASHBOARD ERROR", { message: err instanceof Error ? err.message : String(err) });
     next(err);
   }
 });
@@ -220,7 +222,8 @@ reportsRouter.get("/weekly", requireAuth, async (req, res, next) => {
     salesWeek.forEach((sale) => {
       const date = dateKey(new Date(sale.created_at));
       if (dailyMap[date] !== undefined) {
-        dailyMap[date] += (sale.is_return ? -1 : 1) * Number(sale.net_amount);
+        const amt = Math.abs(Number(sale.net_amount || 0));
+        dailyMap[date] += sale.is_return ? -amt : amt;
       }
     });
 
@@ -236,25 +239,34 @@ reportsRouter.get("/weekly", requireAuth, async (req, res, next) => {
 });
 
 // GET /api/reports/gst-sales
-reportsRouter.get("/gst-sales", requireAuth, async (req, res, next) => {
-  try {
-    const { from, to } = req.query;
-    if (!from || !to)
-      return res.status(400).json({ error: "from and to dates required" });
+reportsRouter.get(
+  "/gst-sales",
+  requireAuth,
+  requireRole("OWNER", "STORE_MANAGER", "REGIONAL_MANAGER", "PHARMACIST", "ADMIN", "SUPER_ADMIN"),
+  async (req, res, next) => {
+    try {
+      const { from, to } = req.query;
+      if (!from || !to)
+        return res.status(400).json({ error: "from and to dates required" });
 
-    const clinicId = req.user!.clinic_id!;
-    const rows = await queryRaw<{ gst_rate: number; total: number }>(
-      `WITH lines AS (
-         SELECT si.gst_rate, si.total, s.net_amount, COALESCE(s.is_return, false) AS is_return,
-                SUM(si.total) OVER (PARTITION BY s.id) AS line_total
-         FROM sale_items si JOIN sales s ON s.id = si.sale_id
-         WHERE si._deleted=0 AND s._deleted=0 AND s.clinic_id=? AND s.created_at>=? AND s.created_at<=?
-       )
-       SELECT gst_rate, SUM(CASE WHEN line_total <> 0 THEN total * net_amount / line_total ELSE 0 END
-         * CASE WHEN is_return THEN -1 ELSE 1 END) AS total
-       FROM lines GROUP BY gst_rate ORDER BY gst_rate`,
-      [clinicId, from, to],
-    );
+      const clinicId = req.user!.clinic_id!;
+      const rows = await queryRaw<{ gst_rate: number; total: number }>(
+        `WITH lines AS (
+           SELECT si.gst_rate, si.total, s.net_amount, COALESCE(s.is_return, false) AS is_return,
+                  SUM(si.total) OVER (PARTITION BY s.id) AS line_total
+           FROM sale_items si JOIN sales s ON s.id = si.sale_id
+           WHERE si._deleted=0 AND s._deleted=0 AND s.clinic_id=? AND s.created_at>=? AND s.created_at<=?
+         )
+         SELECT gst_rate, SUM(
+           CASE
+             WHEN line_total <> 0 THEN
+               CASE WHEN is_return THEN -ABS(total * net_amount / line_total) ELSE ABS(total * net_amount / line_total) END
+             ELSE 0
+           END
+         ) AS total
+         FROM lines GROUP BY gst_rate ORDER BY gst_rate`,
+        [clinicId, from, to],
+      );
 
     const data = rows.map((r) => {
       const gross = Money.round2(Number(r.total ?? 0));
@@ -388,12 +400,14 @@ reportsRouter.get("/product-wise", requireAuth, async (req, res, next) => {
     }
 
     const rows = await queryRaw<Record<string, any>>(
-      `SELECT si.medicine_id, m.name as medicine_name, SUM(si.quantity) as total_qty_sold, SUM(si.total) as total_revenue
+      `SELECT si.medicine_id, m.name as medicine_name,
+              SUM(CASE WHEN COALESCE(s.is_return, false) THEN -ABS(si.quantity) ELSE si.quantity END) as total_qty_sold,
+              SUM(CASE WHEN COALESCE(s.is_return, false) THEN -ABS(si.total) ELSE si.total END) as total_revenue
        FROM sale_items si
        JOIN sales s ON s.id = si.sale_id
        LEFT JOIN medicines m ON m.id = si.medicine_id
        WHERE ${conditions.join(" AND ")}
-       GROUP BY si.medicine_id, m.name ORDER BY total_revenue DESC`,
+       GROUP BY si.medicine_id, m.name ORDER BY total_revenue DESC LIMIT 500`,
       values,
     );
 
@@ -442,7 +456,11 @@ reportsRouter.get("/party-wise", requireAuth, async (req, res, next) => {
 });
 
 // GET /api/reports/profit-loss
-reportsRouter.get("/profit-loss", requireAuth, async (req, res, next) => {
+reportsRouter.get(
+  "/profit-loss",
+  requireAuth,
+  requireRole("OWNER", "STORE_MANAGER", "REGIONAL_MANAGER", "PHARMACIST", "ADMIN", "SUPER_ADMIN"),
+  async (req, res, next) => {
   try {
     const { from, to } = req.query;
     const clinicId = req.user!.clinic_id!;
@@ -513,7 +531,11 @@ reportsRouter.get("/profit-loss", requireAuth, async (req, res, next) => {
 });
 
 // GET /api/reports/accounting — mobile accounting summary (alias of /accounting/summary)
-reportsRouter.get("/accounting", requireAuth, async (req, res, next) => {
+reportsRouter.get(
+  "/accounting",
+  requireAuth,
+  requireRole("OWNER", "STORE_MANAGER", "REGIONAL_MANAGER", "PHARMACIST", "ADMIN", "SUPER_ADMIN"),
+  async (req, res, next) => {
   try {
     const clinicId = req.user!.clinic_id!;
     const { from, to } = req.query;
@@ -583,14 +605,15 @@ reportsRouter.get("/slow-moving", requireAuth, async (req, res, next) => {
     // Get medicines that had zero sales in the period
     const solMap: Record<string, number> = {};
     const salesData = await queryRaw<{ medicine_id: string; quantity: number }>(
-      `SELECT si.medicine_id, si.quantity
+      `SELECT si.medicine_id,
+              CASE WHEN COALESCE(s.is_return, false) THEN -ABS(si.quantity) ELSE si.quantity END AS quantity
        FROM sale_items si
        JOIN sales s ON s.id = si.sale_id
        WHERE si._deleted=0 AND s._deleted=0 AND s.clinic_id=? AND s.created_at>=?`,
       [clinicId, fromStr],
     );
     salesData.forEach((s) => {
-      solMap[s.medicine_id] = (solMap[s.medicine_id] || 0) + s.quantity;
+      solMap[s.medicine_id] = (solMap[s.medicine_id] || 0) + Number(s.quantity || 0);
     });
 
     const medicines = await queryRaw<Record<string, any>>(
@@ -603,7 +626,7 @@ reportsRouter.get("/slow-moving", requireAuth, async (req, res, next) => {
     );
 
     const slow = medicines
-      .filter((m) => (solMap[m.id] || 0) === 0 && Number(m.current_stock) > 0)
+      .filter((m) => (solMap[m.id] || 0) <= 0 && Number(m.current_stock) > 0)
       .map((m) => ({
         id: m.id,
         name: m.name,
@@ -618,70 +641,87 @@ reportsRouter.get("/slow-moving", requireAuth, async (req, res, next) => {
 });
 
 // GET /api/reports/gstr1-export?month=1&year=2025
-reportsRouter.get("/gstr1-export", requireAuth, async (req, res, next) => {
-  try {
-    const month = parseInt(req.query.month as string, 10);
-    const year = parseInt(req.query.year as string, 10);
-    if (
-      !month ||
-      month < 1 ||
-      month > 12 ||
-      !year ||
-      year < 2000 ||
-      year > 2100
-    ) {
-      return res
-        .status(400)
-        .json({ error: { message: "Valid month (1-12) and year required" } });
-    }
+reportsRouter.get(
+  "/gstr1-export",
+  requireAuth,
+  requireRole("OWNER", "STORE_MANAGER", "REGIONAL_MANAGER", "PHARMACIST", "ADMIN", "SUPER_ADMIN"),
+  async (req, res, next) => {
+    try {
+      const month = parseInt(req.query.month as string, 10);
+      const year = parseInt(req.query.year as string, 10);
+      if (
+        !month ||
+        month < 1 ||
+        month > 12 ||
+        !year ||
+        year < 2000 ||
+        year > 2100
+      ) {
+        return res
+          .status(400)
+          .json({ error: { message: "Valid month (1-12) and year required" } });
+      }
 
-    const start = new Date(Date.UTC(year, month - 1, 1, 0, 0, 0)).toISOString();
-    const end = new Date(
-      Date.UTC(year, month, 0, 23, 59, 59, 999),
-    ).toISOString();
-    const clinicId = req.user!.clinic_id!;
+      const pad = (n: number) => (n < 10 ? `0${n}` : String(n));
+      const daysInMonth = new Date(Date.UTC(year, month, 0)).getUTCDate();
+      const start = new Date(`${year}-${pad(month)}-01T00:00:00+05:30`).toISOString();
+      const end = new Date(`${year}-${pad(month)}-${pad(daysInMonth)}T23:59:59.999+05:30`).toISOString();
+      const clinicId = req.user!.clinic_id!;
 
-    const clinic = (await queryOne("clinics", "id=?", [clinicId])) as any;
+      const clinic = (await queryOne("clinics", "id=?", [clinicId])) as any;
 
-    const salesRaw = await queryRaw<Record<string, any>>(
-      `SELECT s.id, s.invoice_number, s.created_at as sale_date, s.net_amount, c.gstin as customer_gstin
-       FROM sales s
-       LEFT JOIN customers c ON c.id = s.customer_id
-       WHERE s._deleted=0 AND s.is_return=false AND s.clinic_id=? AND s.created_at>=? AND s.created_at<=?`,
-      [clinicId, start, end],
-    );
+      const salesRaw = await queryRaw<Record<string, any>>(
+        `SELECT s.id, s.invoice_number, s.created_at as sale_date, s.net_amount,
+                COALESCE(s.is_return, false) as is_return,
+                COALESCE(s.is_interstate, false) as is_interstate,
+                COALESCE(s.customer_gstin, c.gstin) as customer_gstin
+         FROM sales s
+         LEFT JOIN customers c ON c.id = s.customer_id
+         WHERE s._deleted=0 AND s.clinic_id=? AND s.created_at>=? AND s.created_at<=?`,
+        [clinicId, start, end],
+      );
 
-    const sales: SaleRowForGstr1[] = await Promise.all(
-      salesRaw.map(async (s) => {
-        const items = await queryRaw<Record<string, any>>(
-          `SELECT si.total, si.gst_rate, si.quantity, m.hsn_code, m.name as medicine_name
-         FROM sale_items si
-         LEFT JOIN medicines m ON m.id = si.medicine_id
-         WHERE si._deleted=0 AND si.sale_id=?`,
-          [s.id],
+      // Single batched query eliminates N+1 round trips on large GSTR-1 exports
+      const itemsBySale = new Map<string, any[]>();
+      if (salesRaw.length > 0) {
+        const saleIds = salesRaw.map((s) => s.id);
+        const ph = saleIds.map(() => "?").join(",");
+        const allItems = await queryRaw<Record<string, any>>(
+          `SELECT si.sale_id, si.total, si.gst_rate, si.quantity, m.hsn_code, m.name as medicine_name
+           FROM sale_items si
+           LEFT JOIN medicines m ON m.id = si.medicine_id
+           WHERE si._deleted=0 AND si.sale_id IN (${ph})`,
+          saleIds,
         );
+        for (const it of allItems) {
+          const list = itemsBySale.get(it.sale_id) || [];
+          list.push(it);
+          itemsBySale.set(it.sale_id, list);
+        }
+      }
 
-        return {
-          invoice_number: s.invoice_number,
-          sale_date: s.sale_date,
-          net_amount: Number(s.net_amount),
-          customer_gstin: s.customer_gstin || null,
-          items: items.map((it) => ({
-            total: Number(it.total),
-            gst_rate: Number(it.gst_rate),
-            quantity: it.quantity,
-            hsn_code: it.hsn_code || null,
-            medicine_name: it.medicine_name || "",
-          })),
-        };
-      }),
-    );
+      const sales: SaleRowForGstr1[] = salesRaw.map((s) => ({
+        invoice_number: s.invoice_number,
+        sale_date: s.sale_date,
+        net_amount: Number(s.net_amount),
+        is_return: Boolean(s.is_return),
+        is_interstate: Boolean(s.is_interstate),
+        customer_gstin: s.customer_gstin || null,
+        items: (itemsBySale.get(s.id) || []).map((it) => ({
+          total: Number(it.total),
+          gst_rate: Number(it.gst_rate),
+          quantity: Number(it.quantity),
+          hsn_code: it.hsn_code || null,
+          medicine_name: it.medicine_name || "",
+        })),
+      }));
 
-    const payload = buildGstr1Payload(clinic?.gstin || "", month, year, sales);
-    res.json({ data: payload });
-  } catch (err) {
-    next(err);
-  }
-});
+      const payload = buildGstr1Payload(clinic?.gstin || "", month, year, sales);
+      res.json({ data: payload });
+    } catch (err) {
+      next(err);
+    }
+  },
+);
 
 export default reportsRouter;

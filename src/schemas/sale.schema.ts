@@ -19,7 +19,7 @@ export const createSaleSchema = z.object({
   price_includes_tax: z.boolean().default(false),
   payment_mode: z.enum(['cash', 'upi', 'card', 'credit']).default('cash'),
   payment_status: z.enum(['paid', 'partial', 'credit', 'returned']).default('paid'),
-  paid_amount: z.number().finite().min(0).default(0),
+  paid_amount: z.number().finite().min(0).optional(),
   items: z.array(saleItemSchema).min(1),
   clinic_id: z.string().optional(),
   _local_id: z.string().optional(),

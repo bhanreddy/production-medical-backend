@@ -1,4 +1,4 @@
-import { localDb } from '../local-db';
+import { dbQuery, dbQueryOne } from '../lib/repo';
 
 export type ReconciliationStatus = 'MATCHED' | 'MISMATCH' | 'LEGACY_ONLY' | 'LEDGER_ONLY';
 
@@ -16,47 +16,63 @@ export interface ReconciliationReport {
 
 export class InventoryReconciliationService {
   /**
-   * Reconciles inventory for a specific batch and store location
+   * Reconciles inventory for a specific batch and store location (tenant-scoped when organizationId given).
    */
-  static reconcileBatch(params: {
+  static async reconcileBatch(params: {
     batchId: string;
     medicineId?: string;
     storeId?: string | null;
     organizationId?: string;
-  }): ReconciliationReport {
-    const { batchId, storeId = null } = params;
+  }): Promise<ReconciliationReport> {
+    const { batchId, storeId = null, organizationId } = params;
 
-    // 1. Fetch Legacy Batch Stock
-    const batchRow: any = localDb
-      .prepare('SELECT * FROM medicine_batches WHERE id = ? OR _local_id = ?')
-      .get(batchId, batchId);
+    const batchRow = organizationId
+      ? await dbQueryOne<any>(
+          `SELECT * FROM medicine_batches
+           WHERE (id = ? OR _local_id = ?) AND _deleted = 0
+             AND (organization_id = ? OR clinic_id IN (SELECT clinic_id FROM stores WHERE organization_id = ? AND _deleted = 0))
+           LIMIT 1`,
+          [batchId, batchId, organizationId, organizationId],
+        )
+      : await dbQueryOne<any>(
+          'SELECT * FROM medicine_batches WHERE (id = ? OR _local_id = ?) AND _deleted = 0 LIMIT 1',
+          [batchId, batchId],
+        );
 
     const legacyQty = batchRow ? Number(batchRow.quantity_remaining ?? 0) : null;
     const medicineId = batchRow?.medicine_id || params.medicineId || '';
 
-    // 2. Fetch Inventory Position Stock
     let posRow: any = null;
     if (storeId) {
-      posRow = localDb
-        .prepare('SELECT * FROM inventory_positions WHERE batch_id = ? AND store_id = ?')
-        .get(batchId, storeId);
+      posRow = await dbQueryOne<any>(
+        `SELECT * FROM inventory_positions
+         WHERE batch_id = ? AND store_id = ? ${organizationId ? 'AND organization_id = ?' : ''} AND _deleted = 0
+         LIMIT 1`,
+        organizationId ? [batchId, storeId, organizationId] : [batchId, storeId],
+      );
     } else {
-      posRow = localDb
-        .prepare('SELECT * FROM inventory_positions WHERE batch_id = ?')
-        .get(batchId);
+      posRow = await dbQueryOne<any>(
+        `SELECT * FROM inventory_positions
+         WHERE batch_id = ? ${organizationId ? 'AND organization_id = ?' : ''} AND _deleted = 0
+         LIMIT 1`,
+        organizationId ? [batchId, organizationId] : [batchId],
+      );
     }
     const posQty = posRow ? Number(posRow.quantity_on_hand ?? 0) : null;
 
-    // 3. Compute Ledger Sum of Movements
     let ledgerRows: any[] = [];
     if (storeId) {
-      ledgerRows = localDb
-        .prepare('SELECT quantity_delta FROM stock_ledger WHERE batch_id = ? AND store_id = ?')
-        .all(batchId, storeId);
+      ledgerRows = await dbQuery<any>(
+        `SELECT quantity_delta FROM stock_ledger
+         WHERE batch_id = ? AND store_id = ? ${organizationId ? 'AND organization_id = ?' : ''} AND _deleted = 0`,
+        organizationId ? [batchId, storeId, organizationId] : [batchId, storeId],
+      );
     } else {
-      ledgerRows = localDb
-        .prepare('SELECT quantity_delta FROM stock_ledger WHERE batch_id = ?')
-        .all(batchId);
+      ledgerRows = await dbQuery<any>(
+        `SELECT quantity_delta FROM stock_ledger
+         WHERE batch_id = ? ${organizationId ? 'AND organization_id = ?' : ''} AND _deleted = 0`,
+        organizationId ? [batchId, organizationId] : [batchId],
+      );
     }
 
     let ledgerQty: number | null = null;
@@ -64,7 +80,6 @@ export class InventoryReconciliationService {
       ledgerQty = ledgerRows.reduce((acc, row) => acc + Number(row.quantity_delta || 0), 0);
     }
 
-    // 4. Determine Reconciliation Diagnostic State
     let status: ReconciliationStatus = 'MATCHED';
     let discrepancyDelta = 0;
     let diagnostics = 'Stock positions and ledger movements are fully consistent.';
@@ -80,14 +95,15 @@ export class InventoryReconciliationService {
     } else {
       const activeLegacy = legacyQty ?? 0;
       const activePos = posQty ?? 0;
-      const activeLedger = ledgerQty ?? activeLegacy; // fallback if ledger hasn't backfilled historical movements
+      const activeLedger = ledgerQty ?? activeLegacy;
 
       if (activeLegacy === activePos && (ledgerQty === null || activeLegacy === activeLedger)) {
         status = 'MATCHED';
         discrepancyDelta = 0;
       } else {
         status = 'MISMATCH';
-        discrepancyDelta = Math.abs(activeLegacy - activePos) + (ledgerQty !== null ? Math.abs(activePos - activeLedger) : 0);
+        discrepancyDelta =
+          Math.abs(activeLegacy - activePos) + (ledgerQty !== null ? Math.abs(activePos - activeLedger) : 0);
         diagnostics = `Discrepancy detected: Legacy=${activeLegacy}, Position=${activePos}, LedgerNet=${ledgerQty}`;
       }
     }

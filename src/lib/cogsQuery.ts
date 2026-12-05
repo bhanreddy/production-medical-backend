@@ -18,7 +18,8 @@ export function buildCogsLineQuery(dateFrom?: string, dateTo?: string, clinicId?
   }
 
   const sql = `
-    SELECT si.quantity as qty,
+    SELECT
+      CASE WHEN COALESCE(s.is_return, false) THEN -ABS(si.quantity) ELSE si.quantity END as qty,
       COALESCE(
         NULLIF(latest_pi.purchase_price, 0),
         NULLIF(mb.purchase_price, 0),
@@ -31,13 +32,13 @@ export function buildCogsLineQuery(dateFrom?: string, dateTo?: string, clinicId?
       SELECT pi.purchase_price
       FROM purchase_items pi
       WHERE pi.deleted_at IS NULL
+        AND pi.clinic_id = s.clinic_id
         AND pi.medicine_id::text = si.medicine_id::text
         AND pi.batch_number = mb.batch_number
       ORDER BY pi.updated_at DESC NULLS LAST, pi.id DESC
       LIMIT 1
     ) latest_pi ON true
     WHERE si.deleted_at IS NULL AND s.deleted_at IS NULL
-      AND COALESCE(s.is_return, false) = false
       AND si.batch_id IS NOT NULL
       ${dateFilter}
   `;

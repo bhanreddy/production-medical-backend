@@ -32,7 +32,7 @@ export const csvRowSchema = z.object({
   generic_name: z.string().optional(),
   manufacturer: z.string().optional(),
   batch_number: z.string().min(1),
-  expiry_date: z.string(),
+  expiry_date: z.string().trim().regex(/^(0?[1-9]|1[0-2])\/\d{4}$/, 'expiry_date must be MM/YYYY'),
   quantity: z.coerce.number().int().positive(),
   purchase_price: z.coerce.number().positive(),
   mrp: z.coerce.number().positive(),

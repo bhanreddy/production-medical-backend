@@ -1,7 +1,9 @@
 import Database from 'better-sqlite3';
 import path from 'path';
 
-const DB_PATH = process.env.LOCAL_DB_PATH || path.join(__dirname, '..', 'local.db');
+const DB_PATH =
+  process.env.LOCAL_DB_PATH ||
+  (process.env.DATABASE_URL ? ':memory:' : path.join(__dirname, '..', 'local.db'));
 export let localDb = new Database(DB_PATH);
 
 /** Replace the disposable working copy with the current committed cloud checkpoint. */
@@ -149,8 +151,65 @@ export function initLocalDb() {
       id TEXT, organization_id TEXT, store_id TEXT, counter_id TEXT, terminal_id TEXT,
       action_type TEXT NOT NULL, requesting_user_id TEXT NOT NULL, authorizing_user_id TEXT NOT NULL,
       entity_type TEXT, entity_id TEXT, reason TEXT NOT NULL, old_value TEXT, new_value TEXT,
-      status TEXT DEFAULT 'APPROVED', created_at TEXT,
+      status TEXT DEFAULT 'APPROVED', expires_at TEXT, consumed_at TEXT, consumed_sale_id TEXT, created_at TEXT,
       _local_id TEXT PRIMARY KEY, _synced INTEGER DEFAULT 0, _deleted INTEGER DEFAULT 0, _updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS user_refresh_tokens (
+      id TEXT PRIMARY KEY,
+      jti TEXT NOT NULL UNIQUE,
+      user_id TEXT NOT NULL,
+      family_id TEXT NOT NULL,
+      token_hash TEXT NOT NULL,
+      expires_at TEXT NOT NULL,
+      revoked_at TEXT,
+      replaced_by_jti TEXT,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS background_jobs (
+      id TEXT PRIMARY KEY,
+      _local_id TEXT,
+      organization_id TEXT,
+      clinic_id TEXT,
+      job_type TEXT NOT NULL,
+      payload TEXT NOT NULL DEFAULT '{}',
+      status TEXT NOT NULL DEFAULT 'PENDING',
+      attempts INTEGER NOT NULL DEFAULT 0,
+      max_attempts INTEGER NOT NULL DEFAULT 3,
+      run_after TEXT NOT NULL,
+      last_error TEXT,
+      result TEXT,
+      created_by TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      _updated_at TEXT,
+      completed_at TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS subscription_plans (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL UNIQUE,
+      display_name TEXT NOT NULL,
+      price_monthly REAL NOT NULL DEFAULT 0,
+      price_annual REAL NOT NULL DEFAULT 0,
+      features TEXT NOT NULL DEFAULT '{}',
+      limits TEXT NOT NULL DEFAULT '{}',
+      is_active INTEGER DEFAULT 1,
+      created_at TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS clinic_subscriptions (
+      id TEXT PRIMARY KEY,
+      clinic_id TEXT NOT NULL,
+      plan_name TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'trial',
+      billing_cycle TEXT NOT NULL DEFAULT 'monthly',
+      current_period_start TEXT,
+      current_period_end TEXT,
+      trial_end TEXT,
+      cancelled_at TEXT,
+      created_at TEXT
     );
 
     -- Mirror tables
@@ -173,8 +232,8 @@ export function initLocalDb() {
     );
 
     CREATE TABLE IF NOT EXISTS customers (
-      id TEXT, organization_id TEXT, store_id TEXT, clinic_id TEXT, name TEXT, phone TEXT, email TEXT, doctor_name TEXT, address TEXT,
-      outstanding_balance REAL DEFAULT 0, total_purchases REAL DEFAULT 0, importance_score INTEGER DEFAULT 0, last_purchase_date TEXT, is_active INTEGER, created_at TEXT,
+      id TEXT, organization_id TEXT, store_id TEXT, clinic_id TEXT, name TEXT, phone TEXT, email TEXT, doctor_name TEXT, address TEXT, gstin TEXT,
+      credit_limit REAL DEFAULT 0, outstanding_balance REAL DEFAULT 0, total_purchases REAL DEFAULT 0, importance_score INTEGER DEFAULT 0, last_purchase_date TEXT, is_active INTEGER, created_at TEXT,
       _local_id TEXT PRIMARY KEY, _synced INTEGER DEFAULT 0, _deleted INTEGER DEFAULT 0, _updated_at TEXT NOT NULL
     );
 
@@ -1145,7 +1204,26 @@ export function initLocalDb() {
     { table: 'medicine_batches', col: 'is_recalled', type: 'INTEGER DEFAULT 0' },
   ];
 
-  safeAddColumns.push({ table: 'users', col: 'email', type: 'TEXT' });
+  safeAddColumns.push(
+    { table: 'users', col: 'email', type: 'TEXT' },
+    { table: 'users', col: 'supervisor_pin_hash', type: 'TEXT' },
+    { table: 'supervisor_authorizations', col: 'expires_at', type: 'TEXT' },
+    { table: 'supervisor_authorizations', col: 'consumed_at', type: 'TEXT' },
+    { table: 'supervisor_authorizations', col: 'consumed_sale_id', type: 'TEXT' },
+    { table: 'refill_reminders', col: 'medicine_name', type: 'TEXT' },
+    { table: 'background_jobs', col: '_local_id', type: 'TEXT' },
+    { table: 'background_jobs', col: '_updated_at', type: 'TEXT' },
+    { table: 'sales', col: 'cgst_amount', type: 'REAL DEFAULT 0' },
+    { table: 'sales', col: 'sgst_amount', type: 'REAL DEFAULT 0' },
+    { table: 'sales', col: 'igst_amount', type: 'REAL DEFAULT 0' },
+    { table: 'sales', col: 'is_interstate', type: 'INTEGER DEFAULT 0' },
+    { table: 'sales', col: 'customer_gstin', type: 'TEXT' },
+    { table: 'sale_items', col: 'cgst_amount', type: 'REAL DEFAULT 0' },
+    { table: 'sale_items', col: 'sgst_amount', type: 'REAL DEFAULT 0' },
+    { table: 'sale_items', col: 'igst_amount', type: 'REAL DEFAULT 0' },
+    { table: 'customers', col: 'credit_limit', type: 'REAL DEFAULT 0' },
+    { table: 'customers', col: 'gstin', type: 'TEXT' },
+  );
 
   for (const { table, col, type } of safeAddColumns) {
     try {

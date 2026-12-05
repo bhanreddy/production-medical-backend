@@ -1,6 +1,8 @@
 import { Router } from 'express';
 import { z } from 'zod';
 import { requireAuth } from '../../middleware/auth';
+import { requireRole } from '../../middleware/rbac';
+import { enforcePlan } from '../../middleware/planEnforcement';
 import { validateV1Headers } from '../middleware/requireV1Context';
 import { getV1 } from '../types';
 import {
@@ -12,6 +14,7 @@ import {
 } from './syncService';
 
 export const v1SyncRouter = Router();
+const syncPushRole = requireRole('CASHIER', 'PHARMACIST', 'STORE_MANAGER', 'OWNER', 'ADMIN', 'SUPER_ADMIN');
 
 const pushBodySchema = z.object({
   sessionId: z.string().uuid(),
@@ -23,7 +26,7 @@ const pushBodySchema = z.object({
       remoteId: z.string().uuid().nullable().optional(),
       operation: z.enum(['CREATE', 'UPDATE', 'DELETE']),
       version: z.number().int().min(1).default(1),
-      payload: z.record(z.unknown()).default({}),
+      payload: z.record(z.string(), z.unknown()).default({}),
       localCreatedAt: z.string().optional(),
       localUpdatedAt: z.string().optional(),
     })
@@ -59,7 +62,7 @@ v1SyncRouter.post('/session/complete', requireAuth, validateV1Headers, async (re
   }
 });
 
-v1SyncRouter.post('/push', requireAuth, validateV1Headers, async (req, res, next) => {
+v1SyncRouter.post('/push', requireAuth, syncPushRole, enforcePlan, validateV1Headers, async (req, res, next) => {
   try {
     const v1 = getV1(req);
     const body = pushBodySchema.parse(req.body);
@@ -93,7 +96,8 @@ v1SyncRouter.get('/pull', requireAuth, validateV1Headers, async (req, res, next)
     const v1 = getV1(req);
     const since = (req.query.since as string) || 'never';
     const tables = (req.query.tables as string) || 'medicines,customers,suppliers,invoices,purchases,expenses';
-    const limit = parseInt(String(req.query.limit || '500'), 10);
+    const rawLimit = Number(req.query.limit ?? 500);
+    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(rawLimit, 500) : 500;
     const out = await pullChanges(v1.clinicId, v1.deviceId, since, tables, limit);
     res.json(out);
   } catch (e) {

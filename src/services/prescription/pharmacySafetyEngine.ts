@@ -1,10 +1,10 @@
-import { localDb } from '../../local-db';
-import { localMutate } from '../../lib/localMutate';
+import { dbQuery, dbQueryOne, dbMutate } from '../../lib/repo';
+import { AppError } from '../../lib/appError';
 import { PatientAllergy, SafetyWarningEvent, SubstitutionEvent, SubstitutionPolicy } from '../../domain/prescriptionTypes';
 import { v4 as uuidv4 } from 'uuid';
 
 export class PatientAllergyService {
-  static recordAllergy(params: {
+  static async recordAllergy(params: {
     organizationId: string;
     patientId: string;
     allergen: string;
@@ -13,9 +13,18 @@ export class PatientAllergyService {
     severity?: 'MILD' | 'MODERATE' | 'SEVERE' | 'ANAPHYLAXIS';
     recordedBy?: string;
     source?: string;
-  }): PatientAllergy {
+  }): Promise<PatientAllergy> {
+    const patient = await dbQueryOne(
+      `SELECT id FROM customers WHERE (id = ? OR _local_id = ?) AND _deleted = 0
+         AND (organization_id = ? OR (organization_id IS NULL AND clinic_id IN (SELECT id FROM clinics WHERE organization_id = ?)) OR clinic_id = ?)`,
+      [params.patientId, params.patientId, params.organizationId, params.organizationId, params.organizationId]
+    );
+    if (!patient) {
+      throw new AppError(404, 'Patient not found in organization', 'PATIENT_NOT_FOUND');
+    }
+
     const id = uuidv4();
-    const record = localMutate({
+    const record = await dbMutate({
       table: 'patient_allergies',
       operation: 'INSERT',
       data: {
@@ -37,19 +46,21 @@ export class PatientAllergyService {
     return record as PatientAllergy;
   }
 
-  static getPatientAllergies(patientId: string, organizationId?: string): PatientAllergy[] {
-    const rows: any[] = localDb
-      .prepare('SELECT * FROM patient_allergies WHERE patient_id = ? AND active = 1 AND _deleted = 0' + (organizationId ? ' AND organization_id = ?' : ''))
-      .all(patientId, ...(organizationId ? [organizationId] : []));
-    return rows as PatientAllergy[];
+  static async getPatientAllergies(patientId: string, organizationId?: string): Promise<PatientAllergy[]> {
+    const rows = await dbQuery<PatientAllergy>(
+      'SELECT * FROM patient_allergies WHERE patient_id = ? AND active = 1 AND _deleted = 0' + (organizationId ? ' AND organization_id = ?' : ''),
+      [patientId, ...(organizationId ? [organizationId] : [])]
+    );
+    return rows;
   }
 
-  static checkAllergyMatch(params: {
+  static async checkAllergyMatch(params: {
     patientId: string;
+    organizationId?: string;
     medicineName: string;
     composition?: string | null;
-  }): { hasMatch: boolean; matchedAllergen?: string; warningMessage?: string } {
-    const allergies = this.getPatientAllergies(params.patientId);
+  }): Promise<{ hasMatch: boolean; matchedAllergen?: string; warningMessage?: string }> {
+    const allergies = await this.getPatientAllergies(params.patientId, params.organizationId);
     if (allergies.length === 0) {
       return { hasMatch: false };
     }
@@ -112,12 +123,57 @@ export interface DrugKnowledgeProvider {
   getInteractions(params: { productIds: string[] }): any[];
 }
 
+export interface ClinicalSafetyAssessment {
+  providerStatus: 'DISABLED_NO_KNOWLEDGE_PROVIDER' | 'ENABLED';
+  providerNote: string;
+  allergyWarnings: Array<{ medicineName: string; matchedAllergen: string; warningMessage: string }>;
+  duplicateIngredientWarning: { hasDuplicate: boolean; duplicateIngredient?: string; warningMessage?: string };
+  drugInteractions: any[];
+}
+
 export class DefaultDrugKnowledgeProvider implements DrugKnowledgeProvider {
   status: 'DISABLED_NO_KNOWLEDGE_PROVIDER' = 'DISABLED_NO_KNOWLEDGE_PROVIDER';
 
   getInteractions(): any[] {
     // Complies with Trusted Knowledge Source Rule: Returns empty interactions list when no external provider is configured
     return [];
+  }
+
+  async evaluateClinicalSafety(params: {
+    organizationId: string;
+    patientId?: string | null;
+    cartItems: Array<{ medicineId?: string; medicineName: string; composition?: string | null }>;
+  }): Promise<ClinicalSafetyAssessment> {
+    const allergyWarnings: Array<{ medicineName: string; matchedAllergen: string; warningMessage: string }> = [];
+    if (params.patientId) {
+      for (const item of params.cartItems) {
+        const match = await PatientAllergyService.checkAllergyMatch({
+          patientId: params.patientId,
+          organizationId: params.organizationId,
+          medicineName: item.medicineName,
+          composition: item.composition,
+        });
+        if (match.hasMatch && match.matchedAllergen && match.warningMessage) {
+          allergyWarnings.push({
+            medicineName: item.medicineName,
+            matchedAllergen: match.matchedAllergen,
+            warningMessage: match.warningMessage,
+          });
+        }
+      }
+    }
+
+    const duplicateIngredientWarning = DuplicateIngredientGuard.checkDuplicateIngredients({
+      cartItems: params.cartItems,
+    });
+
+    return {
+      providerStatus: this.status,
+      providerNote: 'External drug-drug interaction knowledge base is not configured; interaction screening was not performed.',
+      allergyWarnings,
+      duplicateIngredientWarning,
+      drugInteractions: this.getInteractions(),
+    };
   }
 }
 
@@ -140,7 +196,7 @@ export class SubstitutionEngine {
     return { isSubstitution: true, policyStatus: 'PHARMACIST_APPROVAL_REQUIRED' };
   }
 
-  static recordSubstitution(params: {
+  static async recordSubstitution(params: {
     organizationId: string;
     prescriptionId: string;
     prescriptionItemId: string;
@@ -153,9 +209,17 @@ export class SubstitutionEngine {
     reason: string;
     customerConfirmed?: boolean;
     doctorConfirmed?: boolean;
-  }): SubstitutionEvent {
+  }): Promise<SubstitutionEvent> {
+    const rx = await dbQueryOne<{ organization_id?: string }>(
+      'SELECT organization_id FROM prescriptions WHERE (id = ? OR _local_id = ?) AND _deleted = 0',
+      [params.prescriptionId, params.prescriptionId]
+    );
+    if (rx && rx.organization_id && rx.organization_id !== params.organizationId) {
+      throw new AppError(404, 'Prescription not found', 'RX_NOT_FOUND');
+    }
+
     const id = uuidv4();
-    const record = localMutate({
+    const record = await dbMutate({
       table: 'substitution_events',
       operation: 'INSERT',
       data: {

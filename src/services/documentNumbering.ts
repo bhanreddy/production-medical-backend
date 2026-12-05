@@ -1,6 +1,7 @@
-import { localDb } from '../local-db';
 import { v4 as uuidv4 } from 'uuid';
 import { DocumentType } from '../domain/units';
+import { dbExecute, dbQueryOne, isPostgresActive, withDbTransaction } from '../lib/repo';
+import { businessDate } from '../lib/businessDate';
 
 export interface GenerateDocNumberOptions {
   organizationId: string;
@@ -13,21 +14,18 @@ export interface GenerateDocNumberOptions {
 
 export class DocumentNumberingService {
   /**
-   * Helper to derive standard Indian Financial Year code (e.g., "26-27" for FY 2026-2027)
+   * Derive Indian Financial Year code (e.g., "26-27" for FY 2026-2027) in store timezone.
    */
   static getFinancialYearCode(date: Date = new Date()): string {
-    const month = date.getMonth(); // 0-indexed (0 = Jan, 3 = Apr)
-    const year = date.getFullYear();
-    const startYear = month >= 3 ? year : year - 1;
+    const istDate = businessDate(date, 'Asia/Kolkata');
+    const [yearStr, monthStr] = istDate.split('-');
+    const year = Number(yearStr);
+    const month = Number(monthStr); // 1-12
+    const startYear = month >= 4 ? year : year - 1;
     const endYear = startYear + 1;
-    const startStr = String(startYear).slice(-2);
-    const endStr = String(endYear).slice(-2);
-    return `${startStr}-${endStr}`;
+    return `${String(startYear).slice(-2)}-${String(endYear).slice(-2)}`;
   }
 
-  /**
-   * Default prefix mappings per document type
-   */
   static getDefaultPrefix(documentType: DocumentType, storeCode: string = 'MAIN'): string {
     const code = storeCode.toUpperCase();
     switch (documentType) {
@@ -69,9 +67,9 @@ export class DocumentNumberingService {
   }
 
   /**
-   * Generates the next sequential document number atomically.
+   * Generates the next sequential document number atomically using row locking.
    */
-  static generate(options: GenerateDocNumberOptions): string {
+  static async generate(options: GenerateDocNumberOptions): Promise<string> {
     const {
       organizationId,
       storeId = null,
@@ -84,12 +82,12 @@ export class DocumentNumberingService {
     const fyCode = this.getFinancialYearCode(date);
     const nowIso = new Date().toISOString();
 
-    // Resolve store_code if storeId provided
     let storeCode = 'MAIN';
     if (storeId) {
-      const storeRow: any = localDb
-        .prepare('SELECT store_code FROM stores WHERE id = ? OR _local_id = ?')
-        .get(storeId, storeId);
+      const storeRow = await dbQueryOne<{ store_code?: string }>(
+        'SELECT store_code FROM stores WHERE (id = ? OR _local_id = ?) LIMIT 1',
+        [storeId, storeId],
+      );
       if (storeRow?.store_code) {
         storeCode = storeRow.store_code;
       }
@@ -97,97 +95,72 @@ export class DocumentNumberingService {
 
     const defaultPrefix = customPrefix || this.getDefaultPrefix(documentType, storeCode);
 
-    // Atomically find or create sequence record inside transaction
-    const getNextNumberTx = localDb.transaction(() => {
-      // Find matching sequence configuration
-      let seqRow: any;
-      if (storeId && financialYearId) {
-        seqRow = localDb
-          .prepare(
-            `SELECT * FROM document_sequences 
-             WHERE organization_id = ? AND store_id = ? AND document_type = ? AND financial_year_id = ?
-             LIMIT 1`
-          )
-          .get(organizationId, storeId, documentType, financialYearId);
-      } else if (storeId && !financialYearId) {
-        seqRow = localDb
-          .prepare(
-            `SELECT * FROM document_sequences 
-             WHERE organization_id = ? AND store_id = ? AND document_type = ?
-             LIMIT 1`
-          )
-          .get(organizationId, storeId, documentType);
-      } else if (!storeId && financialYearId) {
-        seqRow = localDb
-          .prepare(
-            `SELECT * FROM document_sequences 
-             WHERE organization_id = ? AND store_id IS NULL AND document_type = ? AND financial_year_id = ?
-             LIMIT 1`
-          )
-          .get(organizationId, documentType, financialYearId);
-      } else {
-        seqRow = localDb
-          .prepare(
-            `SELECT * FROM document_sequences 
-             WHERE organization_id = ? AND store_id IS NULL AND document_type = ?
-             LIMIT 1`
-          )
-          .get(organizationId, documentType);
+    const findSeqSql = (hasStore: boolean, hasFy: boolean) => `
+      SELECT * FROM document_sequences
+      WHERE organization_id = ?
+        AND ${hasStore ? 'store_id = ?' : 'store_id IS NULL'}
+        AND document_type = ?
+        AND ${hasFy ? 'financial_year_id = ?' : 'financial_year_id IS NULL'}
+        AND _deleted = 0
+      LIMIT 1 FOR UPDATE
+    `;
+
+    const findParams: unknown[] = [organizationId];
+    if (storeId) findParams.push(storeId);
+    findParams.push(documentType);
+    if (financialYearId) findParams.push(financialYearId);
+
+    const result = await withDbTransaction(async () => {
+      let seqRow = await dbQueryOne<any>(findSeqSql(Boolean(storeId), Boolean(financialYearId)), findParams);
+
+      if (!seqRow) {
+        const newSeqId = uuidv4();
+        const insertSql = isPostgresActive()
+          ? `INSERT INTO document_sequences (
+               id, _local_id, organization_id, store_id, document_type, financial_year_id,
+               prefix, suffix, padding, current_sequence, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, '', 4, 0, ?, ?)
+             ON CONFLICT DO NOTHING`
+          : `INSERT OR IGNORE INTO document_sequences (
+               id, _local_id, organization_id, store_id, document_type, financial_year_id,
+               prefix, suffix, padding, current_sequence, created_at, updated_at, _updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, '', 4, 0, ?, ?, ?)`;
+
+        const insertParams = isPostgresActive()
+          ? [newSeqId, newSeqId, organizationId, storeId, documentType, financialYearId, defaultPrefix, nowIso, nowIso]
+          : [newSeqId, newSeqId, organizationId, storeId, documentType, financialYearId, defaultPrefix, nowIso, nowIso, nowIso];
+
+        try {
+          await dbExecute(insertSql, insertParams);
+        } catch (err: any) {
+          if (err?.code !== '23505') throw err;
+        }
+        seqRow = await dbQueryOne<any>(findSeqSql(Boolean(storeId), Boolean(financialYearId)), findParams);
       }
 
       if (!seqRow) {
-        // Insert new sequence configuration
-        const newSeqId = uuidv4();
-        localDb
-          .prepare(
-            `INSERT OR REPLACE INTO document_sequences (
-               id, _local_id, organization_id, store_id, document_type, financial_year_id,
-               prefix, suffix, padding, current_sequence, created_at, updated_at, _updated_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, '', 4, 1, ?, ?, ?)`
-          )
-          .run(
-            newSeqId,
-            newSeqId,
-            organizationId,
-            storeId,
-            documentType,
-            financialYearId,
-            defaultPrefix,
-            nowIso,
-            nowIso,
-            nowIso
-          );
-
-        return {
-          prefix: defaultPrefix,
-          suffix: '',
-          padding: 4,
-          sequence: 1,
-        };
-      } else {
-        // Increment sequence atomically
-        const newSeq = (seqRow.current_sequence || 0) + 1;
-        localDb
-          .prepare(
-            `UPDATE document_sequences 
-             SET current_sequence = ?, updated_at = ?, _updated_at = ?
-             WHERE _local_id = ? OR id = ?`
-          )
-          .run(newSeq, nowIso, nowIso, seqRow._local_id, seqRow.id);
-
-        return {
-          prefix: seqRow.prefix || defaultPrefix,
-          suffix: seqRow.suffix || '',
-          padding: seqRow.padding || 4,
-          sequence: newSeq,
-        };
+        throw new Error(`Failed to resolve document sequence for ${documentType}`);
       }
+
+      const newSeq = Number(seqRow.current_sequence || 0) + 1;
+      await dbExecute(
+        isPostgresActive()
+          ? 'UPDATE document_sequences SET current_sequence = ?, updated_at = ? WHERE id = ?'
+          : 'UPDATE document_sequences SET current_sequence = ?, updated_at = ?, _updated_at = ? WHERE _local_id = ? OR id = ?',
+        isPostgresActive()
+          ? [newSeq, nowIso, seqRow.id]
+          : [newSeq, nowIso, nowIso, seqRow._local_id, seqRow.id],
+      );
+
+      return {
+        prefix: seqRow.prefix || defaultPrefix,
+        suffix: seqRow.suffix || '',
+        padding: Number(seqRow.padding || 4),
+        sequence: newSeq,
+      };
     });
 
-    const result = getNextNumberTx();
     const paddedSeq = String(result.sequence).padStart(result.padding, '0');
-    
-    // Format: PREFIX/FY/SEQUENCE or PREFIX-SEQUENCE
     if (result.prefix.includes('/')) {
       return `${result.prefix}/${fyCode}/${paddedSeq}${result.suffix}`;
     }

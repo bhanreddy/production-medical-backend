@@ -1,23 +1,21 @@
 // orderLifecycleService.ts — Core Order Lifecycle & Orchestration Service
-import { localDb } from '../../local-db';
-import { localMutate } from '../../lib/localMutate';
+import { dbExecute, dbMutate, dbQuery, dbQueryOne, isPostgresActive, withDbTransaction } from '../../lib/repo';
 import { v4 as uuidv4 } from 'uuid';
 import { DocumentNumberingService } from '../documentNumbering';
 import { OrderStateMachine } from './orderStateMachine';
-import { OrderQuoteService, OrderQuoteRequest } from './orderQuoteService';
+import { OrderQuoteService } from './orderQuoteService';
 import { FulfilmentEngine } from './fulfilmentEngine';
 import { OrderReservationService } from './orderReservationService';
 import { OrderPickupService } from './orderPickupService';
 import { OrderEventService } from './orderEventService';
 import { CustomerAddressService } from './customerAddressService';
+import { LoyaltyEngine } from '../commercial/loyaltyEngine';
 import { Money } from '../../lib/money';
 import {
   Order,
   OrderItem,
   OrderStatus,
   OrderPrescriptionStatus,
-  OrderPaymentStatus,
-  OrderFulfilmentStatus,
   OrderPriority,
   OrderSource,
   OrderChannel,
@@ -77,7 +75,7 @@ export class OrderLifecycleService {
   /**
    * Create an unconfirmed Draft order (no inventory reservation)
    */
-  static createDraftOrder(params: CreateOrderParams): { orderId: string; order: Order; items: OrderItem[] } {
+  static async createDraftOrder(params: CreateOrderParams): Promise<{ orderId: string; order: Order; items: OrderItem[] }> {
     const {
       organizationId,
       customerId,
@@ -95,119 +93,123 @@ export class OrderLifecycleService {
       createdBy = 'SYSTEM',
     } = params;
 
-    const customer: any = localDb
-      .prepare('SELECT * FROM customers WHERE id = ? OR _local_id = ?')
-      .get(customerId, customerId);
+    return withDbTransaction(async () => {
+      const customer = await dbQueryOne<any>(
+        `SELECT * FROM customers WHERE (id = ? OR _local_id = ?) AND _deleted = 0
+           AND (organization_id = ? OR (organization_id IS NULL AND clinic_id IN (SELECT id FROM clinics WHERE organization_id = ?)))`,
+        [customerId, customerId, organizationId, organizationId]
+      );
 
-    if (!customer) {
-      throw new AppError(404, `Customer not found: ${customerId}`, 'CUSTOMER_NOT_FOUND');
-    }
+      if (!customer) {
+        throw new AppError(404, `Customer not found: ${customerId}`, 'CUSTOMER_NOT_FOUND');
+      }
 
-    const quote = OrderQuoteService.generateQuote({
-      organizationId,
-      storeId: requestedStoreId,
-      customerId,
-      channel,
-      fulfilmentType,
-      items,
-      couponCode,
-      redeemLoyaltyCredits,
-    });
-
-    const orderId = uuidv4();
-    const orderNumber = `DRAFT-${Math.random().toString(36).substring(2, 8).toUpperCase()}`;
-    const nowIso = new Date().toISOString();
-
-    const orderRecord = localMutate({
-      table: 'orders',
-      operation: 'INSERT',
-      data: {
-        id: orderId,
-        _local_id: orderId,
-        organization_id: organizationId,
-        order_number: orderNumber,
-        customer_id: customerId,
-        patient_id: patientId,
-        source,
+      const quote = await OrderQuoteService.generateQuote({
+        organizationId,
+        storeId: requestedStoreId,
+        customerId,
         channel,
-        fulfilment_type: fulfilmentType,
-        requested_store_id: requestedStoreId,
-        status: 'DRAFT',
-        prescription_status: quote.hasPrescriptionMedication ? 'PENDING_REVIEW' : 'NOT_REQUIRED',
-        payment_status: 'UNPAID',
-        fulfilment_status: 'UNASSIGNED',
-        priority,
-        customer_notes: customerNotes,
-        internal_notes: internalNotes,
-        subtotal_paise: quote.subtotalPaise,
-        subtotal: quote.subtotal,
-        discount_total_paise: quote.discountTotalPaise,
-        discount_total: quote.discountTotal,
-        tax_total_paise: quote.taxTotalPaise,
-        tax_total: quote.taxTotal,
-        loyalty_redemption_paise: quote.loyaltyRedemptionPaise,
-        loyalty_redemption_credits: quote.loyaltyRedemptionCredits,
-        delivery_charge_paise: quote.deliveryChargePaise,
-        delivery_charge: quote.deliveryCharge,
-        round_off_paise: quote.roundOffPaise,
-        round_off: quote.roundOff,
-        grand_total_paise: quote.grandTotalPaise,
-        grand_total: quote.grandTotal,
-        quote_expires_at: quote.expiresAt,
-        placed_at: nowIso,
-        created_by: createdBy,
-        created_at: nowIso,
-        updated_at: nowIso,
-      },
-    });
+        fulfilmentType,
+        items,
+        couponCode,
+        redeemLoyaltyCredits,
+      });
 
-    const insertedItems: OrderItem[] = [];
-    for (const qLine of quote.commercialQuote.lines) {
-      const origItem = items.find(i => i.medicine_id === qLine.medicineId);
-      const itemId = uuidv4();
-      const itemRecord = localMutate({
-        table: 'order_items',
+      const orderId = uuidv4();
+      const orderNumber = `DRAFT-${orderId.slice(0, 8).toUpperCase()}`;
+      const nowIso = new Date().toISOString();
+
+      const orderRecord = await dbMutate({
+        table: 'orders',
         operation: 'INSERT',
         data: {
-          id: itemId,
-          _local_id: itemId,
-          order_id: orderId,
+          id: orderId,
+          _local_id: orderId,
           organization_id: organizationId,
-          medicine_id: qLine.medicineId,
-          medicine_name: qLine.medicineName,
-          requested_unit: qLine.unitType,
-          conversion_factor: qLine.conversionFactor,
-          requested_quantity: qLine.requestedQuantity,
-          base_quantity: qLine.baseQuantity,
-          fulfilled_quantity: 0,
-          cancelled_quantity: 0,
-          substituted_quantity: 0,
-          prescription_required: (origItem as any)?.prescription_required || (origItem as any)?.prescription_id ? 1 : 0,
-          prescription_item_id: origItem?.prescription_item_id || null,
-          prescription_id: origItem?.prescription_id || null,
-          mrp_paise: qLine.mrpPaise,
-          unit_price_paise: qLine.effectiveUnitPricePaise || qLine.basePricePaise,
-          discount_amount_paise: qLine.totalDiscountPaise || 0,
-          taxable_amount_paise: qLine.taxableAmountPaise,
-          tax_amount_paise: qLine.taxAmountPaise,
-          gst_rate: qLine.gstRate,
-          line_total_paise: qLine.lineTotalPaise,
-          status: 'REQUESTED',
-          notes: origItem?.notes || null,
+          order_number: orderNumber,
+          customer_id: customerId,
+          patient_id: patientId,
+          source,
+          channel,
+          fulfilment_type: fulfilmentType,
+          requested_store_id: requestedStoreId,
+          status: 'DRAFT',
+          prescription_status: quote.hasPrescriptionMedication ? 'PENDING_REVIEW' : 'NOT_REQUIRED',
+          payment_status: 'UNPAID',
+          fulfilment_status: 'UNASSIGNED',
+          priority,
+          customer_notes: customerNotes,
+          internal_notes: internalNotes,
+          subtotal_paise: quote.subtotalPaise,
+          subtotal: quote.subtotal,
+          discount_total_paise: quote.discountTotalPaise,
+          discount_total: quote.discountTotal,
+          tax_total_paise: quote.taxTotalPaise,
+          tax_total: quote.taxTotal,
+          loyalty_redemption_paise: quote.loyaltyRedemptionPaise,
+          loyalty_redemption_credits: quote.loyaltyRedemptionCredits,
+          delivery_charge_paise: quote.deliveryChargePaise,
+          delivery_charge: quote.deliveryCharge,
+          round_off_paise: quote.roundOffPaise,
+          round_off: quote.roundOff,
+          grand_total_paise: quote.grandTotalPaise,
+          grand_total: quote.grandTotal,
+          quote_expires_at: quote.expiresAt,
+          placed_at: nowIso,
+          created_by: createdBy,
           created_at: nowIso,
           updated_at: nowIso,
         },
       });
-      insertedItems.push(itemRecord);
-    }
 
-    return { orderId, order: orderRecord, items: insertedItems };
+      const insertedItems: OrderItem[] = [];
+      for (const qLine of quote.commercialQuote.lines) {
+        const origItem = items.find(i => i.medicine_id === qLine.medicineId);
+        const itemId = uuidv4();
+        const itemRecord = await dbMutate({
+          table: 'order_items',
+          operation: 'INSERT',
+          data: {
+            id: itemId,
+            _local_id: itemId,
+            order_id: orderId,
+            organization_id: organizationId,
+            medicine_id: qLine.medicineId,
+            medicine_name: qLine.medicineName,
+            requested_unit: qLine.unitType,
+            conversion_factor: qLine.conversionFactor,
+            requested_quantity: qLine.requestedQuantity,
+            base_quantity: qLine.baseQuantity,
+            fulfilled_quantity: 0,
+            cancelled_quantity: 0,
+            substituted_quantity: 0,
+            prescription_required: (origItem as any)?.prescription_required || (origItem as any)?.prescription_id ? 1 : 0,
+            prescription_item_id: origItem?.prescription_item_id || null,
+            prescription_id: origItem?.prescription_id || null,
+            mrp_paise: qLine.mrpPaise,
+            unit_price_paise: qLine.effectiveUnitPricePaise || qLine.basePricePaise,
+            discount_amount_paise: qLine.totalDiscountPaise || 0,
+            taxable_amount_paise: qLine.taxableAmountPaise,
+            tax_amount_paise: qLine.taxAmountPaise,
+            gst_rate: qLine.gstRate,
+            line_total_paise: qLine.lineTotalPaise,
+            status: 'REQUESTED',
+            notes: origItem?.notes || null,
+            created_at: nowIso,
+            updated_at: nowIso,
+          },
+        });
+        insertedItems.push(itemRecord);
+      }
+
+      return { orderId, order: orderRecord, items: insertedItems };
+    });
   }
 
   /**
    * Authoritative Order Confirmation Flow
    */
-  static confirmOrder(params: CreateOrderParams): { orderId: string; orderNumber: string; order: Order; items: OrderItem[] } {
+  static async confirmOrder(params: CreateOrderParams): Promise<{ orderId: string; orderNumber: string; order: Order; items: OrderItem[] }> {
     const {
       organizationId,
       customerId,
@@ -229,132 +231,205 @@ export class OrderLifecycleService {
       createdBy = 'SYSTEM',
     } = params;
 
-    // 1. Idempotency Guard: If key provided, check for existing order
-    if (idempotencyKey) {
-      const existingOrder: any = localDb
-        .prepare('SELECT * FROM orders WHERE idempotency_key = ? AND organization_id = ?')
-        .get(idempotencyKey, organizationId);
+    return withDbTransaction(async () => {
+      const lockSuffix = isPostgresActive() ? ' FOR UPDATE' : '';
 
-      if (existingOrder) {
-        const existingItems = localDb
-          .prepare('SELECT * FROM order_items WHERE order_id = ? AND _deleted = 0')
-          .all(existingOrder.id);
-        return {
-          orderId: existingOrder.id,
-          orderNumber: existingOrder.order_number,
-          order: existingOrder as Order,
-          items: existingItems as OrderItem[],
-        };
-      }
-    }
+      // 1. Idempotency Guard: If key provided, check for existing order
+      if (idempotencyKey) {
+        const existingOrder = await dbQueryOne<any>(
+          `SELECT * FROM orders WHERE idempotency_key = ? AND organization_id = ? AND _deleted = 0${lockSuffix}`,
+          [idempotencyKey, organizationId]
+        );
 
-    // 2. Validate Customer
-    const customer: any = localDb
-      .prepare('SELECT * FROM customers WHERE (id = ? OR _local_id = ?) AND organization_id = ?')
-      .get(customerId, customerId, organizationId);
-
-    if (!customer) {
-      throw new AppError(404, `Customer not found: ${customerId}`, 'CUSTOMER_NOT_FOUND');
-    }
-
-    // 3. Resolve & Validate Delivery Address for Home Delivery
-    let resolvedAddress: any = null;
-    if (fulfilmentType === 'HOME_DELIVERY') {
-      if (addressId) {
-        resolvedAddress = CustomerAddressService.getAddressById(addressId, organizationId);
-      } else if (deliveryAddress) {
-        resolvedAddress = CustomerAddressService.saveAddress({
-          organizationId,
-          customerId,
-          recipientName: deliveryAddress.recipient_name,
-          phone: deliveryAddress.phone,
-          addressLine1: deliveryAddress.address_line_1,
-          addressLine2: deliveryAddress.address_line_2,
-          locality: deliveryAddress.locality,
-          city: deliveryAddress.city,
-          state: deliveryAddress.state,
-          pincode: deliveryAddress.pincode,
-          landmark: deliveryAddress.landmark,
-          latitude: deliveryAddress.latitude,
-          longitude: deliveryAddress.longitude,
-          deliveryInstructions: deliveryAddress.delivery_instructions,
-        });
-      }
-
-      if (!resolvedAddress) {
-        throw new AppError(400, 'Valid delivery address is required for HOME_DELIVERY orders', 'ADDRESS_REQUIRED');
-      }
-    }
-
-    // 4. Generate Server-Side Authoritative Commercial Quote
-    const quote = OrderQuoteService.generateQuote({
-      organizationId,
-      storeId: requestedStoreId,
-      customerId,
-      channel,
-      fulfilmentType,
-      items,
-      couponCode,
-      redeemLoyaltyCredits,
-    });
-
-    // 5. Prescription Safety Verification
-    let prescriptionStatus: OrderPrescriptionStatus = 'NOT_REQUIRED';
-    if (quote.hasPrescriptionMedication) {
-      prescriptionStatus = 'PENDING_REVIEW';
-
-      // Check if any verified prescription is attached for the items
-      for (const it of items) {
-        const medRow: any = localDb
-          .prepare('SELECT name, prescription_required FROM medicines WHERE id = ? OR _local_id = ?')
-          .get(it.medicine_id, it.medicine_id);
-
-        if (medRow?.prescription_required) {
-          let hasVerifiedRx = false;
-          if (it.prescription_id) {
-            const rx: any = localDb
-              .prepare("SELECT verification_status, status FROM prescriptions WHERE (id = ? OR _local_id = ?) AND _deleted = 0")
-              .get(it.prescription_id, it.prescription_id);
-            if (rx?.verification_status === 'VERIFIED') {
-              hasVerifiedRx = true;
-            }
-          }
-
-          if (hasVerifiedRx) {
-            prescriptionStatus = 'VERIFIED';
-          }
+        if (existingOrder) {
+          const existingItems = await dbQuery<any>(
+            'SELECT * FROM order_items WHERE order_id = ? AND _deleted = 0',
+            [existingOrder.id]
+          );
+          return {
+            orderId: existingOrder.id,
+            orderNumber: existingOrder.order_number,
+            order: existingOrder as Order,
+            items: existingItems as OrderItem[],
+          };
         }
       }
-    }
 
-    // 6. Select Best Eligible Fulfilment Location
-    const selectedLocation = FulfilmentEngine.selectBestLocation({
-      organizationId,
-      items,
-      fulfilmentType,
-      requestedStoreId,
-      customerCoordinates: resolvedAddress?.latitude && resolvedAddress?.longitude
-        ? { latitude: resolvedAddress.latitude, longitude: resolvedAddress.longitude }
-        : null,
-      pincode: resolvedAddress?.pincode || null,
-      requireSingleStoreFulfilment: true,
-    });
+      // 2. Validate Customer
+      const customer = await dbQueryOne<any>(
+        `SELECT * FROM customers WHERE (id = ? OR _local_id = ?) AND _deleted = 0
+           AND (organization_id = ? OR (organization_id IS NULL AND clinic_id IN (SELECT id FROM clinics WHERE organization_id = ?)))`,
+        [customerId, customerId, organizationId, organizationId]
+      );
 
-    const fulfilmentStoreId = selectedLocation.locationId;
+      if (!customer) {
+        throw new AppError(404, `Customer not found: ${customerId}`, 'CUSTOMER_NOT_FOUND');
+      }
 
-    // 7. Atomic Order Creation & Inventory Reservation
-    let confirmedOrder: Order | null = null;
-    let confirmedItems: OrderItem[] = [];
+      // 3. Resolve & Validate Delivery Address for Home Delivery
+      let resolvedAddress: any = null;
+      if (fulfilmentType === 'HOME_DELIVERY') {
+        if (addressId) {
+          resolvedAddress = await CustomerAddressService.getAddressById(addressId, organizationId);
+        } else if (deliveryAddress) {
+          resolvedAddress = await CustomerAddressService.saveAddress({
+            organizationId,
+            customerId,
+            recipientName: deliveryAddress.recipient_name,
+            phone: deliveryAddress.phone,
+            addressLine1: deliveryAddress.address_line_1,
+            addressLine2: deliveryAddress.address_line_2,
+            locality: deliveryAddress.locality,
+            city: deliveryAddress.city,
+            state: deliveryAddress.state,
+            pincode: deliveryAddress.pincode,
+            landmark: deliveryAddress.landmark,
+            latitude: deliveryAddress.latitude,
+            longitude: deliveryAddress.longitude,
+            deliveryInstructions: deliveryAddress.delivery_instructions,
+          });
+        }
 
-    const executeConfirmationTx = localDb.transaction(() => {
+        if (!resolvedAddress) {
+          throw new AppError(400, 'Valid delivery address is required for HOME_DELIVERY orders', 'ADDRESS_REQUIRED');
+        }
+      }
+
+      // 4. Generate Server-Side Authoritative Commercial Quote
+      const quote = await OrderQuoteService.generateQuote({
+        organizationId,
+        storeId: requestedStoreId,
+        customerId,
+        channel,
+        fulfilmentType,
+        items,
+        couponCode,
+        redeemLoyaltyCredits,
+      });
+
+      // 5. Prescription Safety Verification (ALL Rx-required items must have valid verified non-expired Rx)
+      let prescriptionStatus: OrderPrescriptionStatus = 'NOT_REQUIRED';
+      if (quote.hasPrescriptionMedication) {
+        let allRxVerified = true;
+        let sawRxItem = false;
+
+        for (const it of items) {
+          const medRow = await dbQueryOne<{ name: string; prescription_required?: number | boolean }>(
+            'SELECT name, prescription_required FROM medicines WHERE (id = ? OR _local_id = ?) AND organization_id = ? AND _deleted = 0',
+            [it.medicine_id, it.medicine_id, organizationId]
+          );
+
+          if (medRow?.prescription_required) {
+            sawRxItem = true;
+            let itemHasVerifiedRx = false;
+            if (it.prescription_id) {
+              const rx = await dbQueryOne<{ verification_status: string; status: string; valid_until?: string | null }>(
+                `SELECT verification_status, status, valid_until FROM prescriptions
+                 WHERE (id = ? OR _local_id = ?) AND organization_id = ? AND _deleted = 0`,
+                [it.prescription_id, it.prescription_id, organizationId]
+              );
+              const notExpired = !rx?.valid_until || new Date(rx.valid_until).getTime() >= Date.now();
+              if (rx?.verification_status === 'VERIFIED' && !['REJECTED', 'CANCELLED', 'EXPIRED'].includes(rx.status) && notExpired) {
+                itemHasVerifiedRx = true;
+              }
+            }
+
+            if (!itemHasVerifiedRx) {
+              allRxVerified = false;
+              break;
+            }
+          }
+        }
+
+        prescriptionStatus = sawRxItem && allRxVerified ? 'VERIFIED' : 'PENDING_REVIEW';
+      }
+
+      // 6. Select Best Eligible Fulfilment Location
+      const selectedLocation = await FulfilmentEngine.selectBestLocation({
+        organizationId,
+        items,
+        fulfilmentType,
+        requestedStoreId,
+        customerCoordinates: resolvedAddress?.latitude && resolvedAddress?.longitude
+          ? { latitude: resolvedAddress.latitude, longitude: resolvedAddress.longitude }
+          : null,
+        pincode: resolvedAddress?.pincode || null,
+        requireSingleStoreFulfilment: true,
+      });
+
+      const fulfilmentStoreId = selectedLocation.locationId;
+
+      // 7. Atomic Order Creation, Coupon/Loyalty Commit & Inventory Reservation
       const orderId = uuidv4();
-      const orderNumber = DocumentNumberingService.generate({
+      const orderNumber = await DocumentNumberingService.generate({
         organizationId,
         storeId: fulfilmentStoreId,
         documentType: 'ORDER',
       });
 
       const nowIso = new Date().toISOString();
+
+      // Reserve Coupon Count Atomically if a coupon was applied
+      const appliedCouponId = quote.commercialQuote.couponValidation?.isValid
+        ? quote.commercialQuote.couponValidation.coupon?.id
+        : null;
+      if (appliedCouponId) {
+        const couponRow = await dbQueryOne<any>(
+          `SELECT id, is_active, max_uses, current_uses, max_uses_per_customer
+           FROM coupons WHERE (id = ? OR _local_id = ?) AND organization_id = ? AND _deleted = 0${lockSuffix}`,
+          [appliedCouponId, appliedCouponId, organizationId]
+        );
+        if (!couponRow || !couponRow.is_active) {
+          throw new AppError(409, 'Coupon is no longer active', 'COUPON_INACTIVE');
+        }
+        if (couponRow.max_uses != null && Number(couponRow.current_uses || 0) >= Number(couponRow.max_uses)) {
+          throw new AppError(409, 'Coupon usage limit reached', 'USAGE_LIMIT_REACHED');
+        }
+        if (customerId && couponRow.max_uses_per_customer != null && Number(couponRow.max_uses_per_customer) > 0) {
+          const custRed = await dbQueryOne<{ count: number }>(
+            `SELECT COUNT(*) AS count FROM coupon_redemptions
+             WHERE organization_id = ? AND coupon_id = ? AND customer_id = ? AND _deleted = 0`,
+            [organizationId, couponRow.id, customerId]
+          );
+          if (Number(custRed?.count || 0) >= Number(couponRow.max_uses_per_customer)) {
+            throw new AppError(409, 'Customer coupon limit reached', 'CUSTOMER_LIMIT_REACHED');
+          }
+        }
+        const couponUpd = await dbExecute(
+          `UPDATE coupons SET current_uses = COALESCE(current_uses, 0) + 1, updated_at = ?, _updated_at = ?
+           WHERE id = ? AND organization_id = ? AND is_active = 1 AND (max_uses IS NULL OR COALESCE(current_uses, 0) < max_uses)`,
+          [nowIso, nowIso, couponRow.id, organizationId]
+        );
+        if (!couponUpd.changes) {
+          throw new AppError(409, 'Coupon usage limit reached', 'USAGE_LIMIT_REACHED');
+        }
+      }
+
+      // Deduct Loyalty Credits Atomically if redeemed
+      if (quote.commercialQuote.loyaltyCreditsRedeemed > 0 && customerId) {
+        await LoyaltyEngine.recordTransaction({
+          organizationId,
+          customerId,
+          transactionType: 'REDEEM',
+          credits: -quote.commercialQuote.loyaltyCreditsRedeemed,
+          monetaryValuePaise: quote.loyaltyRedemptionPaise,
+          saleId: null,
+          idempotencyKey: `order-redeem-${orderId}`,
+          notes: `Loyalty credits redeemed on Order #${orderNumber}`,
+        });
+      }
+
+      // Validate Prepaid Payment if provided
+      let orderPaymentStatus = 'UNPAID';
+      let prepaidAmtPaise = 0;
+      if (prepaidPayment) {
+        const rawAmt = Number(prepaidPayment.amount ?? quote.grandTotal);
+        if (!Number.isFinite(rawAmt) || rawAmt <= 0) {
+          throw new AppError(400, 'Prepaid payment amount must be positive', 'INVALID_PREPAID_AMOUNT');
+        }
+        prepaidAmtPaise = Money.toPaise(rawAmt);
+        orderPaymentStatus = prepaidAmtPaise >= quote.grandTotalPaise ? 'PAID' : 'PARTIAL';
+      }
 
       // Generate pickup code for Click & Collect / Store Pickup
       let pickupCode: string | null = null;
@@ -365,12 +440,11 @@ export class OrderLifecycleService {
         pickupCodeHash = codeGen.hash;
       }
 
-      // Initial Order Status: If prescription needs review, order stays in PRESCRIPTION_PENDING; otherwise CONFIRMED
+      // Initial Order Status
       const initialStatus: OrderStatus =
         prescriptionStatus === 'PENDING_REVIEW' ? 'PRESCRIPTION_PENDING' : 'CONFIRMED';
 
-      // Insert Order Record
-      const orderRecord = localMutate({
+      await dbMutate({
         table: 'orders',
         operation: 'INSERT',
         data: {
@@ -387,7 +461,7 @@ export class OrderLifecycleService {
           fulfilment_store_id: fulfilmentStoreId,
           status: initialStatus,
           prescription_status: prescriptionStatus,
-          payment_status: prepaidPayment ? 'PAID' : 'UNPAID',
+          payment_status: orderPaymentStatus,
           fulfilment_status: 'ASSIGNED',
           priority,
           customer_notes: customerNotes,
@@ -399,7 +473,7 @@ export class OrderLifecycleService {
           tax_total_paise: quote.taxTotalPaise,
           tax_total: quote.taxTotal,
           loyalty_redemption_paise: quote.loyaltyRedemptionPaise,
-          loyalty_redemption_credits: quote.loyaltyRedemptionCredits,
+          loyalty_redemption_credits: quote.commercialQuote.loyaltyCreditsRedeemed || 0,
           delivery_charge_paise: quote.deliveryChargePaise,
           delivery_charge: quote.deliveryCharge,
           round_off_paise: quote.roundOffPaise,
@@ -421,7 +495,7 @@ export class OrderLifecycleService {
       // Insert Address Snapshot if Home Delivery
       if (resolvedAddress) {
         const snapId = uuidv4();
-        localMutate({
+        await dbMutate({
           table: 'order_address_snapshots',
           operation: 'INSERT',
           data: {
@@ -449,15 +523,16 @@ export class OrderLifecycleService {
       }
 
       // Save Commercial Snapshot
-      OrderQuoteService.saveCommercialSnapshot(orderId, organizationId, quote);
+      await OrderQuoteService.saveCommercialSnapshot(orderId, organizationId, quote);
 
       // Insert Order Items
+      const confirmedItems: OrderItem[] = [];
       const orderItemsToReserve: Array<{ orderItemId: string; medicineId: string; baseQuantity: number }> = [];
 
       for (const qLine of quote.commercialQuote.lines) {
         const origItem = items.find(i => i.medicine_id === qLine.medicineId);
         const itemId = uuidv4();
-        const itemRecord = localMutate({
+        const itemRecord = await dbMutate({
           table: 'order_items',
           operation: 'INSERT',
           data: {
@@ -500,7 +575,7 @@ export class OrderLifecycleService {
 
       // Create Fulfilment Group Header
       const fulfilmentId = uuidv4();
-      localMutate({
+      await dbMutate({
         table: 'order_fulfilments',
         operation: 'INSERT',
         data: {
@@ -522,7 +597,7 @@ export class OrderLifecycleService {
 
       // Lock FEFO Inventory Reservations (unless blocked on prescription review)
       if (prescriptionStatus !== 'PENDING_REVIEW') {
-        const allocations = OrderReservationService.reserveOrderStock({
+        const allocations = await OrderReservationService.reserveOrderStock({
           orderId,
           organizationId,
           storeId: fulfilmentStoreId,
@@ -530,10 +605,9 @@ export class OrderLifecycleService {
           createdBy,
         });
 
-        // Insert Order Fulfilment Items
         for (const alloc of allocations) {
           const fiId = uuidv4();
-          localMutate({
+          await dbMutate({
             table: 'order_fulfilment_items',
             operation: 'INSERT',
             data: {
@@ -556,21 +630,21 @@ export class OrderLifecycleService {
           });
         }
 
-        // Update items to RESERVED
-        localDb
-          .prepare("UPDATE order_items SET status = 'RESERVED', updated_at = ?, _updated_at = ? WHERE order_id = ?")
-          .run(nowIso, nowIso, orderId);
+        await dbExecute(
+          "UPDATE order_items SET status = 'RESERVED', updated_at = ?, _updated_at = ? WHERE order_id = ? AND organization_id = ?",
+          [nowIso, nowIso, orderId, organizationId]
+        );
 
-        localDb
-          .prepare("UPDATE orders SET status = 'INVENTORY_RESERVED', fulfilment_status = 'RESERVED', updated_at = ?, _updated_at = ? WHERE id = ?")
-          .run(nowIso, nowIso, orderId);
+        await dbExecute(
+          "UPDATE orders SET status = 'INVENTORY_RESERVED', fulfilment_status = 'RESERVED', updated_at = ?, _updated_at = ? WHERE id = ? AND organization_id = ?",
+          [nowIso, nowIso, orderId, organizationId]
+        );
       }
 
       // Record Prepaid Payment if provided
       if (prepaidPayment) {
         const pTxId = uuidv4();
-        const amtPaise = Math.round(Number(prepaidPayment.amount || quote.grandTotal) * 100);
-        localMutate({
+        await dbMutate({
           table: 'payment_transactions',
           operation: 'INSERT',
           data: {
@@ -580,10 +654,10 @@ export class OrderLifecycleService {
             store_id: fulfilmentStoreId,
             order_id: orderId,
             tender_type: (prepaidPayment.tender_type || 'UPI').toUpperCase(),
-            amount: Money.toRupees(amtPaise),
-            amount_paise: amtPaise,
+            amount: Money.toRupees(prepaidAmtPaise),
+            amount_paise: prepaidAmtPaise,
             currency: 'INR',
-            reference_number: prepaidPayment.reference_number || `TXN-${Math.random().toString(36).substring(2, 10).toUpperCase()}`,
+            reference_number: prepaidPayment.reference_number || `TXN-${pTxId.slice(0, 8).toUpperCase()}`,
             provider: prepaidPayment.provider || 'GATEWAY',
             status: 'COMPLETED',
             created_at: nowIso,
@@ -591,8 +665,7 @@ export class OrderLifecycleService {
         });
       }
 
-      // Log Confirmation Event
-      OrderEventService.logEvent({
+      await OrderEventService.logEvent({
         orderId,
         fulfilmentId,
         organizationId,
@@ -610,57 +683,85 @@ export class OrderLifecycleService {
         notes: `Order #${orderNumber} confirmed at ${selectedLocation.locationName}`,
       });
 
-      confirmedOrder = localDb.prepare('SELECT * FROM orders WHERE id = ?').get(orderId) as any;
+      const confirmedOrder = await dbQueryOne<Order>('SELECT * FROM orders WHERE id = ?', [orderId]);
+      return {
+        orderId: confirmedOrder!.id,
+        orderNumber: confirmedOrder!.order_number,
+        order: confirmedOrder!,
+        items: confirmedItems,
+      };
     });
-
-    executeConfirmationTx();
-
-    return {
-      orderId: confirmedOrder!.id,
-      orderNumber: confirmedOrder!.order_number,
-      order: confirmedOrder!,
-      items: confirmedItems,
-    };
   }
 
   /**
    * Cancel an order and safely release/refund
    */
-  static cancelOrder(params: {
+  static async cancelOrder(params: {
     orderId: string;
     organizationId: string;
     reason?: OrderCancellationReason | string;
     cancelledByUserId: string;
-  }): { success: boolean; order: Order } {
+  }): Promise<{ success: boolean; order: Order }> {
     const { orderId, organizationId, reason = 'CUSTOMER_REQUEST', cancelledByUserId } = params;
 
-    const order: any = localDb
-      .prepare('SELECT * FROM orders WHERE (id = ? OR _local_id = ?) AND organization_id = ?')
-      .get(orderId, orderId, organizationId);
+    return withDbTransaction(async () => {
+      const lockSuffix = isPostgresActive() ? ' FOR UPDATE' : '';
+      const order = await dbQueryOne<any>(
+        `SELECT * FROM orders WHERE (id = ? OR _local_id = ?) AND organization_id = ? AND _deleted = 0${lockSuffix}`,
+        [orderId, orderId, organizationId]
+      );
 
-    if (!order) {
-      throw new AppError(404, 'Order not found', 'ORDER_NOT_FOUND');
-    }
+      if (!order) {
+        throw new AppError(404, 'Order not found', 'ORDER_NOT_FOUND');
+      }
 
-    const cancelCheck = OrderStateMachine.canCancelOrder(order.status);
-    if (!cancelCheck.allowed) {
-      throw new AppError(400, cancelCheck.reason || 'Order cannot be cancelled', 'CANNOT_CANCEL_ORDER');
-    }
+      const cancelCheck = OrderStateMachine.canCancelOrder(order.status);
+      if (!cancelCheck.allowed) {
+        throw new AppError(400, cancelCheck.reason || 'Order cannot be cancelled', 'CANNOT_CANCEL_ORDER');
+      }
 
-    const nowIso = new Date().toISOString();
+      const nowIso = new Date().toISOString();
 
-    const cancelTx = localDb.transaction(() => {
       // 1. Release all active inventory reservations
-      OrderReservationService.releaseOrderReservations(order.id, organizationId);
+      await OrderReservationService.releaseOrderReservations(order.id, organizationId);
 
-      // 2. If prepaid, create refund record
-      if (order.payment_status === 'PAID' || order.payment_status === 'PARTIALLY_PAID') {
-        const paymentTx: any = localDb
-          .prepare("SELECT * FROM payment_transactions WHERE order_id = ? AND status = 'COMPLETED'")
-          .get(order.id);
+      // 2. Restore redeemed loyalty credits & reserved coupon count if not converted to sale
+      if (Number(order.loyalty_redemption_credits || 0) > 0 && order.customer_id) {
+        await LoyaltyEngine.recordTransaction({
+          organizationId,
+          customerId: order.customer_id,
+          transactionType: 'REVERSAL',
+          credits: Number(order.loyalty_redemption_credits),
+          monetaryValuePaise: Number(order.loyalty_redemption_paise || 0),
+          saleId: null,
+          idempotencyKey: `order-cancel-${order.id}`,
+          notes: `Loyalty credits restored on cancelled Order #${order.order_number}`,
+        });
+      }
+
+      if (!order.sale_id) {
+        const snap = await OrderQuoteService.getCommercialSnapshot(order.id, organizationId);
+        const appliedCouponId = snap?.commercialQuote?.couponValidation?.isValid
+          ? snap.commercialQuote.couponValidation.coupon?.id
+          : null;
+        if (appliedCouponId) {
+          await dbExecute(
+            `UPDATE coupons SET current_uses = CASE WHEN COALESCE(current_uses, 0) > 0 THEN current_uses - 1 ELSE 0 END, updated_at = ?, _updated_at = ? WHERE id = ? AND organization_id = ?`,
+            [nowIso, nowIso, appliedCouponId, organizationId]
+          );
+        }
+      }
+
+      // 3. If prepaid, create refund record
+      if (order.payment_status === 'PAID' || order.payment_status === 'PARTIALLY_PAID' || order.payment_status === 'PARTIAL') {
+        const paymentTx = await dbQueryOne<any>(
+          "SELECT * FROM payment_transactions WHERE order_id = ? AND organization_id = ? AND status = 'COMPLETED'",
+          [order.id, organizationId]
+        );
 
         const refundId = uuidv4();
-        localMutate({
+        const refundAmtPaise = paymentTx?.amount_paise || order.grand_total_paise || Math.round(Number(order.grand_total || 0) * 100);
+        await dbMutate({
           table: 'order_refunds',
           operation: 'INSERT',
           data: {
@@ -669,11 +770,11 @@ export class OrderLifecycleService {
             order_id: order.id,
             organization_id: organizationId,
             payment_transaction_id: paymentTx?.id || null,
-            amount_paise: order.grand_total_paise || Math.round(order.grand_total * 100),
-            amount: order.grand_total,
+            amount_paise: refundAmtPaise,
+            amount: Money.toRupees(refundAmtPaise),
             reason: `Order cancelled: ${reason}`,
             status: 'PENDING',
-            refund_reference: `REF-${Math.random().toString(36).substring(2, 10).toUpperCase()}`,
+            refund_reference: `REF-${refundId.slice(0, 8).toUpperCase()}`,
             processed_by: cancelledByUserId,
             processed_at: nowIso,
             created_at: nowIso,
@@ -681,25 +782,26 @@ export class OrderLifecycleService {
           },
         });
 
-        localDb
-          .prepare("UPDATE orders SET payment_status = 'REFUND_PENDING' WHERE id = ?")
-          .run(order.id);
+        await dbExecute(
+          "UPDATE orders SET payment_status = 'REFUND_PENDING' WHERE id = ? AND organization_id = ?",
+          [order.id, organizationId]
+        );
 
-        OrderEventService.logEvent({
+        await OrderEventService.logEvent({
           orderId: order.id,
           organizationId,
           eventType: 'REFUND_INITIATED',
           actorId: cancelledByUserId,
           details: {
-            refundAmount: order.grand_total,
+            refundAmount: Money.toRupees(refundAmtPaise),
             reason,
           },
-          notes: `Refund of ₹${order.grand_total} initiated for cancelled prepaid order`,
+          notes: `Refund of ₹${Money.toRupees(refundAmtPaise)} initiated for cancelled prepaid order`,
         });
       }
 
-      // 3. Mark Order as CANCELLED
-      localMutate({
+      // 4. Mark Order as CANCELLED
+      await dbMutate({
         table: 'orders',
         operation: 'UPDATE',
         data: {
@@ -710,17 +812,20 @@ export class OrderLifecycleService {
           cancellation_reason: reason,
           updated_at: nowIso,
         },
+        whereScope: { organization_id: organizationId },
       });
 
-      localDb
-        .prepare("UPDATE order_items SET status = 'CANCELLED', updated_at = ?, _updated_at = ? WHERE order_id = ?")
-        .run(nowIso, nowIso, order.id);
+      await dbExecute(
+        "UPDATE order_items SET status = 'CANCELLED', updated_at = ?, _updated_at = ? WHERE order_id = ? AND organization_id = ?",
+        [nowIso, nowIso, order.id, organizationId]
+      );
 
-      localDb
-        .prepare("UPDATE order_fulfilments SET status = 'CANCELLED', cancelled_at = ?, cancellation_reason = ?, updated_at = ?, _updated_at = ? WHERE order_id = ?")
-        .run(nowIso, reason, nowIso, nowIso, order.id);
+      await dbExecute(
+        "UPDATE order_fulfilments SET status = 'CANCELLED', cancelled_at = ?, cancellation_reason = ?, updated_at = ?, _updated_at = ? WHERE order_id = ? AND organization_id = ?",
+        [nowIso, reason, nowIso, nowIso, order.id, organizationId]
+      );
 
-      OrderEventService.logEvent({
+      await OrderEventService.logEvent({
         orderId: order.id,
         organizationId,
         eventType: 'CANCELLED',
@@ -730,55 +835,57 @@ export class OrderLifecycleService {
         details: { reason },
         notes: `Order cancelled. Reason: ${reason}`,
       });
+
+      const updated = await dbQueryOne<Order>('SELECT * FROM orders WHERE id = ?', [order.id]);
+      return { success: true, order: updated! };
     });
-
-    cancelTx();
-
-    const updated = localDb.prepare('SELECT * FROM orders WHERE id = ?').get(order.id);
-    return { success: true, order: updated as any as Order };
   }
 
   /**
    * Reassign fulfilment store
    */
-  static reassignFulfilmentStore(params: {
+  static async reassignFulfilmentStore(params: {
     orderId: string;
     organizationId: string;
     targetStoreId: string;
     reassignedByUserId: string;
     reason?: string;
-  }): { success: boolean; order: Order } {
+  }): Promise<{ success: boolean; order: Order }> {
     const { orderId, organizationId, targetStoreId, reassignedByUserId, reason = 'MANUAL_REASSIGNMENT' } = params;
 
-    const order: any = localDb
-      .prepare('SELECT * FROM orders WHERE (id = ? OR _local_id = ?) AND organization_id = ?')
-      .get(orderId, orderId, organizationId);
+    return withDbTransaction(async () => {
+      const lockSuffix = isPostgresActive() ? ' FOR UPDATE' : '';
+      const order = await dbQueryOne<any>(
+        `SELECT * FROM orders WHERE (id = ? OR _local_id = ?) AND organization_id = ? AND _deleted = 0${lockSuffix}`,
+        [orderId, orderId, organizationId]
+      );
 
-    if (!order) throw new AppError(404, 'Order not found', 'ORDER_NOT_FOUND');
+      if (!order) throw new AppError(404, 'Order not found', 'ORDER_NOT_FOUND');
 
-    if (order.status === 'COMPLETED' || order.status === 'CANCELLED' || order.status === 'READY_FOR_PICKUP') {
-      throw new AppError(400, `Cannot reassign order in status '${order.status}'`, 'CANNOT_REASSIGN_ORDER');
-    }
+      if (order.status === 'COMPLETED' || order.status === 'CANCELLED' || order.status === 'READY_FOR_PICKUP') {
+        throw new AppError(400, `Cannot reassign order in status '${order.status}'`, 'CANNOT_REASSIGN_ORDER');
+      }
 
-    const targetStore: any = localDb
-      .prepare('SELECT * FROM stores WHERE (id = ? OR _local_id = ?) AND organization_id = ?')
-      .get(targetStoreId, targetStoreId, organizationId);
+      const targetStore = await dbQueryOne<any>(
+        'SELECT * FROM stores WHERE (id = ? OR _local_id = ?) AND organization_id = ? AND _deleted = 0',
+        [targetStoreId, targetStoreId, organizationId]
+      );
 
-    if (!targetStore) throw new AppError(404, 'Target store not found', 'STORE_NOT_FOUND');
+      if (!targetStore) throw new AppError(404, 'Target store not found', 'STORE_NOT_FOUND');
 
-    const nowIso = new Date().toISOString();
+      const nowIso = new Date().toISOString();
 
-    const reassignTx = localDb.transaction(() => {
       // 1. Release old store reservations
-      OrderReservationService.releaseOrderReservations(order.id, organizationId);
+      await OrderReservationService.releaseOrderReservations(order.id, organizationId);
 
       // 2. Clear old fulfilment items
-      localDb.prepare('DELETE FROM order_fulfilment_items WHERE order_id = ?').run(order.id);
+      await dbExecute('DELETE FROM order_fulfilment_items WHERE order_id = ? AND organization_id = ?', [order.id, organizationId]);
 
       // 3. Query items to reserve at new store
-      const items: any[] = localDb
-        .prepare("SELECT * FROM order_items WHERE order_id = ? AND _deleted = 0 AND status != 'CANCELLED'")
-        .all(order.id);
+      const items = await dbQuery<any>(
+        "SELECT * FROM order_items WHERE order_id = ? AND _deleted = 0 AND status != 'CANCELLED'",
+        [order.id]
+      );
 
       const itemsToReserve = items.map(it => ({
         orderItemId: it.id,
@@ -787,7 +894,7 @@ export class OrderLifecycleService {
       }));
 
       // 4. Reserve stock at new store
-      const newAllocations = OrderReservationService.reserveOrderStock({
+      const newAllocations = await OrderReservationService.reserveOrderStock({
         orderId: order.id,
         organizationId,
         storeId: targetStore.id,
@@ -796,18 +903,20 @@ export class OrderLifecycleService {
       });
 
       // 5. Update fulfilment header and re-insert items
-      const fulfilment: any = localDb
-        .prepare('SELECT id FROM order_fulfilments WHERE order_id = ?')
-        .get(order.id);
+      const fulfilment = await dbQueryOne<any>(
+        'SELECT id FROM order_fulfilments WHERE order_id = ? AND organization_id = ?',
+        [order.id, organizationId]
+      );
 
       if (fulfilment) {
-        localDb
-          .prepare('UPDATE order_fulfilments SET store_id = ?, updated_at = ?, _updated_at = ? WHERE id = ?')
-          .run(targetStore.id, nowIso, nowIso, fulfilment.id);
+        await dbExecute(
+          'UPDATE order_fulfilments SET store_id = ?, updated_at = ?, _updated_at = ? WHERE id = ?',
+          [targetStore.id, nowIso, nowIso, fulfilment.id]
+        );
 
         for (const alloc of newAllocations) {
           const fiId = uuidv4();
-          localMutate({
+          await dbMutate({
             table: 'order_fulfilment_items',
             operation: 'INSERT',
             data: {
@@ -832,7 +941,7 @@ export class OrderLifecycleService {
       }
 
       // 6. Update order header
-      localMutate({
+      await dbMutate({
         table: 'orders',
         operation: 'UPDATE',
         data: {
@@ -840,9 +949,10 @@ export class OrderLifecycleService {
           fulfilment_store_id: targetStore.id,
           updated_at: nowIso,
         },
+        whereScope: { organization_id: organizationId },
       });
 
-      OrderEventService.logEvent({
+      await OrderEventService.logEvent({
         orderId: order.id,
         organizationId,
         eventType: 'FULFILMENT_REASSIGNED',
@@ -855,11 +965,139 @@ export class OrderLifecycleService {
         },
         notes: `Fulfilment reassigned to store ${targetStore.name}. Reason: ${reason}`,
       });
+
+      const updated = await dbQueryOne<Order>('SELECT * FROM orders WHERE id = ?', [order.id]);
+      return { success: true, order: updated! };
     });
+  }
 
-    reassignTx();
+  /**
+   * Resume a PRESCRIPTION_PENDING order after pharmacist prescription verification, reserving FEFO stock atomically.
+   */
+  static async resumeAfterPrescriptionVerification(params: {
+    orderId: string;
+    organizationId: string;
+    verifiedByUserId: string;
+    prescriptionId?: string;
+  }): Promise<{ success: boolean; order: Order }> {
+    const { orderId, organizationId, verifiedByUserId, prescriptionId } = params;
 
-    const updated = localDb.prepare('SELECT * FROM orders WHERE id = ?').get(order.id);
-    return { success: true, order: updated as any as Order };
+    return withDbTransaction(async () => {
+      const lockSuffix = isPostgresActive() ? ' FOR UPDATE' : '';
+      const order = await dbQueryOne<any>(
+        `SELECT * FROM orders WHERE (id = ? OR _local_id = ?) AND organization_id = ? AND _deleted = 0${lockSuffix}`,
+        [orderId, orderId, organizationId]
+      );
+      if (!order) throw new AppError(404, 'Order not found', 'ORDER_NOT_FOUND');
+      if (order.status !== 'PRESCRIPTION_PENDING') {
+        throw new AppError(409, `Order is in status '${order.status}', not 'PRESCRIPTION_PENDING'`, 'INVALID_ORDER_STATE');
+      }
+
+      const items = await dbQuery<any>(
+        "SELECT * FROM order_items WHERE order_id = ? AND organization_id = ? AND _deleted = 0 AND status != 'CANCELLED'",
+        [order.id, organizationId]
+      );
+
+      for (const it of items) {
+        if (it.prescription_required || prescriptionId || it.prescription_id) {
+          const rxIdToCheck = it.prescription_id || prescriptionId;
+          if (!rxIdToCheck) {
+            throw new AppError(400, `Verified prescription ID required for item ${it.medicine_name}`, 'PRESCRIPTION_REQUIRED');
+          }
+          const rx = await dbQueryOne<any>(
+            'SELECT verification_status, status, valid_until FROM prescriptions WHERE (id = ? OR _local_id = ?) AND organization_id = ? AND _deleted = 0 LIMIT 1',
+            [rxIdToCheck, rxIdToCheck, organizationId]
+          );
+          if (!rx || rx.verification_status !== 'VERIFIED' || ['REJECTED', 'CANCELLED', 'EXPIRED'].includes(rx.status)) {
+            throw new AppError(409, `Linked prescription is not verified for dispensing (${rx?.verification_status || 'MISSING'})`, 'PRESCRIPTION_NOT_VERIFIED');
+          }
+          if (rx.valid_until && new Date(rx.valid_until).getTime() < Date.now()) {
+            throw new AppError(409, 'Linked prescription has expired', 'RX_EXPIRED');
+          }
+          if (!it.prescription_id && prescriptionId) {
+            await dbExecute(
+              'UPDATE order_items SET prescription_id = ? WHERE id = ? AND organization_id = ?',
+              [prescriptionId, it.id, organizationId]
+            );
+          }
+        }
+      }
+
+      const storeId = order.fulfilment_store_id || order.requested_store_id;
+      if (!storeId) {
+        throw new AppError(400, 'Order has no assigned fulfilment store', 'STORE_REQUIRED');
+      }
+
+      const nowIso = new Date().toISOString();
+      const fulfilment = await dbQueryOne<any>(
+        'SELECT id FROM order_fulfilments WHERE order_id = ? AND organization_id = ?',
+        [order.id, organizationId]
+      );
+
+      const itemsToReserve = items.map((it) => ({
+        orderItemId: it.id,
+        medicineId: it.medicine_id,
+        baseQuantity: Number(it.base_quantity || it.requested_quantity || 1),
+      }));
+
+      const allocations = await OrderReservationService.reserveOrderStock({
+        orderId: order.id,
+        organizationId,
+        storeId,
+        items: itemsToReserve,
+        createdBy: verifiedByUserId,
+      });
+
+      if (fulfilment) {
+        for (const alloc of allocations) {
+          const fiId = uuidv4();
+          await dbMutate({
+            table: 'order_fulfilment_items',
+            operation: 'INSERT',
+            data: {
+              id: fiId,
+              _local_id: fiId,
+              fulfilment_id: fulfilment.id,
+              order_id: order.id,
+              order_item_id: alloc.orderItemId,
+              organization_id: organizationId,
+              medicine_id: alloc.medicineId,
+              batch_id: alloc.batchId,
+              quantity_allocated: alloc.quantityAllocated,
+              quantity_picked: 0,
+              quantity_packed: 0,
+              reservation_id: alloc.reservationId,
+              status: 'RESERVED',
+              created_at: nowIso,
+              updated_at: nowIso,
+            },
+          });
+        }
+      }
+
+      await dbExecute(
+        "UPDATE order_items SET status = 'RESERVED', updated_at = ?, _updated_at = ? WHERE order_id = ? AND organization_id = ?",
+        [nowIso, nowIso, order.id, organizationId]
+      );
+
+      await dbExecute(
+        "UPDATE orders SET status = 'INVENTORY_RESERVED', prescription_status = 'VERIFIED', fulfilment_status = 'RESERVED', updated_at = ?, _updated_at = ? WHERE id = ? AND organization_id = ?",
+        [nowIso, nowIso, order.id, organizationId]
+      );
+
+      await OrderEventService.logEvent({
+        orderId: order.id,
+        organizationId,
+        eventType: 'PRESCRIPTION_VERIFIED',
+        fromStatus: 'PRESCRIPTION_PENDING',
+        toStatus: 'INVENTORY_RESERVED',
+        actorId: verifiedByUserId,
+        details: { prescriptionId: prescriptionId || null },
+        notes: 'Order resumed and inventory reserved following prescription verification',
+      });
+
+      const updated = await dbQueryOne<Order>('SELECT * FROM orders WHERE id = ?', [order.id]);
+      return { success: true, order: updated! };
+    });
   }
 }

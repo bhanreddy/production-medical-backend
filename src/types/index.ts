@@ -1,4 +1,15 @@
-export type Role = 'SUPER_ADMIN' | 'OWNER' | 'PHARMACIST' | 'CASHIER' | 'VIEWER';
+export type Role =
+  | 'SUPER_ADMIN'
+  | 'OWNER'
+  | 'ADMIN'
+  | 'HQ_PROCUREMENT'
+  | 'REGIONAL_MANAGER'
+  | 'STORE_MANAGER'
+  | 'PHARMACIST'
+  | 'CASHIER'
+  | 'DOCTOR'
+  | 'STAFF'
+  | 'VIEWER';
 export type Plan = 'trial' | 'basic' | 'pro' | 'custom';
 
 export interface AuthUser {

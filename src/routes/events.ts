@@ -37,18 +37,30 @@ eventsRouter.get('/stream', (req: Request, _res: Response, next: NextFunction) =
   res.write(`data: ${JSON.stringify({ type: 'CONNECTED', payload: { clinicId } })}\n\n`);
 
   // ─── Heartbeat every 30s to keep connection alive ─────
+  const cleanup = () => {
+    clearInterval(heartbeat);
+    removeClient(clinicId, res);
+  };
+
   const heartbeat = setInterval(() => {
-    res.write(': heartbeat\n\n');
+    if (res.destroyed || res.writableEnded) {
+      cleanup();
+      return;
+    }
+    try {
+      res.write(': heartbeat\n\n');
+    } catch {
+      cleanup();
+    }
   }, 30_000);
+  if (typeof heartbeat.unref === 'function') heartbeat.unref();
 
   // ─── Register this client ─────────────────────────────
   addClient(clinicId, res);
 
-  // ─── Cleanup on disconnect ────────────────────────────
-  res.on('close', () => {
-    clearInterval(heartbeat);
-    removeClient(clinicId, res);
-  });
+  // ─── Cleanup on disconnect or socket error ────────────
+  res.on('close', cleanup);
+  res.on('error', cleanup);
 });
 
 export default eventsRouter;

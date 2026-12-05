@@ -8,3 +8,13 @@ dist
 *.db-shm
 *.db-wal
 npm-debug.log*
+tests
+supabase
+src/scripts
+provision.js
+restore.js
+extract_routes.js
+.catalyst-build
+.catalyst-qa.json
+app-config.json
+app-config.local.json

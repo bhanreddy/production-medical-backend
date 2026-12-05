@@ -1,14 +1,10 @@
-/**
- * sync.ts — Express routes for offline-first sync engine.
- *
- * POST /api/sync/push  — Accepts batched operations from clients
- * GET  /api/sync/pull  — Returns delta rows since last pull
- * POST /api/sync/verify — Confirms records exist on server
- */
 import { Router, Request, Response, NextFunction } from 'express';
+import { v4 as uuidv4 } from 'uuid';
 import { requireAuth } from '../middleware/auth';
-import { supabaseAdmin } from '../config/supabase';
+import { requireRole } from '../middleware/rbac';
+import { enforcePlan } from '../middleware/planEnforcement';
 import { auditLog } from '../services/auditLog';
+import { assertSafeIdentifier, dbExecute, dbMutate, dbQuery, dbQueryOne, isPostgresActive, withDbTransaction } from '../lib/repo';
 import {
   pushBodySchema,
   pullQuerySchema,
@@ -16,48 +12,35 @@ import {
   isValidSyncTable,
   isCriticalTable,
   validateBillingPayload,
-  type PushBody,
-  type PullQuery,
-  type SyncableTable,
 } from '../schemas/sync.schema';
 
 export const syncRouter = Router();
+const syncWriteRole = requireRole('CASHIER', 'PHARMACIST', 'STORE_MANAGER', 'OWNER', 'ADMIN', 'SUPER_ADMIN');
 
 /* ─── Column Exclusions ───────────────────────────────── */
-
-/**
- * Columns that should NOT be forwarded from client payload to Supabase insert/update.
- * These are local-only tracking columns or computed server-side.
- */
 const LOCAL_ONLY_COLUMNS = new Set([
-  'id',            // Client uses local UUID as id; server has its own auto-generated id
+  'id',
   '_synced',
   '_deleted',
   '_updated_at',
   'server_id',
-  'last_modified', // Dexie-only epoch timestamp
+  'last_modified',
 ]);
 
-/**
- * Strip local-only columns from a payload before sending to Supabase.
- * Maps `_local_id` from client to the `_local_id` column in Supabase.
- */
-function cleanPayloadForSupabase(
-  payload: Record<string, unknown>,
-): Record<string, unknown> {
+function cleanPayloadForDb(payload: Record<string, unknown>): Record<string, unknown> {
   const cleaned: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(payload)) {
     if (LOCAL_ONLY_COLUMNS.has(key)) continue;
+    assertSafeIdentifier(key, 'column');
     cleaned[key] = value;
   }
   return cleaned;
 }
 
 /* ═══════════════════════════════════════════════════════
-   POST /api/sync/push — Batched push from client
+   POST /api/sync/push — Atomic batched push from offline clients
    ═══════════════════════════════════════════════════════ */
-
-syncRouter.post('/push', requireAuth, async (req: Request, res: Response, next: NextFunction) => {
+syncRouter.post('/push', requireAuth, syncWriteRole, enforcePlan, async (req: Request, res: Response, next: NextFunction) => {
   try {
     const parsed = pushBodySchema.parse(req.body);
     const clinicId = req.user?.clinic_id;
@@ -73,9 +56,10 @@ syncRouter.post('/push', requireAuth, async (req: Request, res: Response, next: 
     const results: Array<{
       table: string;
       queue_id: string;
-      status: 'ok' | 'error';
+      status: 'ok' | 'conflict' | 'error';
       error?: string;
       server_id?: string;
+      expected_version?: number;
     }> = [];
 
     let processedCount = 0;
@@ -83,7 +67,6 @@ syncRouter.post('/push', requireAuth, async (req: Request, res: Response, next: 
     for (const batch of parsed.batches) {
       const { table, operations } = batch;
 
-      // Validate table name
       if (!isValidSyncTable(table)) {
         for (const op of operations) {
           results.push({
@@ -96,158 +79,154 @@ syncRouter.post('/push', requireAuth, async (req: Request, res: Response, next: 
         continue;
       }
 
+      assertSafeIdentifier(table, 'table');
+
       for (const op of operations) {
         try {
-          const payload = cleanPayloadForSupabase(op.payload);
+          const outcome = await withDbTransaction(async () => {
+            const payload = cleanPayloadForDb(op.payload);
+            payload.clinic_id = clinicId;
 
-          // Ensure clinic_id is always the authenticated user's clinic
-          payload.clinic_id = clinicId;
-
-          // Server-side validation for critical tables
-          if (isCriticalTable(table)) {
-            const validation = validateBillingPayload(table, payload);
-            if (!validation.valid) {
-              results.push({
-                table,
-                queue_id: op.queue_id,
-                status: 'error',
-                error: `Validation failed: ${validation.error}`,
-              });
-              continue;
-            }
-          }
-
-          const localId = String(payload._local_id ?? '');
-
-          // Verify ownership of existing row by localId if it exists to prevent cross-tenant overwrites
-          if (localId) {
-            const { data: existingRow, error: checkError } = await supabaseAdmin
-              .from(table)
-              .select('clinic_id')
-              .eq('_local_id', localId)
-              .maybeSingle();
-
-            if (checkError) throw checkError;
-            if (existingRow && existingRow.clinic_id !== clinicId) {
-              results.push({
-                table,
-                queue_id: op.queue_id,
-                status: 'error',
-                error: 'Unauthorized: Record belongs to another clinic',
-              });
-              continue;
-            }
-          }
-
-          if (op.op === 'INSERT') {
-            // Upsert using _local_id as idempotency key
-            const { data, error } = await supabaseAdmin
-              .from(table)
-              .upsert(payload, { onConflict: '_local_id' })
-              .select('id')
-              .single();
-
-            if (error) throw error;
-
-            await auditLog({
-              clinicId,
-              userId,
-              action: 'CREATE',
-              table,
-              recordId: data?.id,
-              newData: payload,
-            });
-
-            results.push({
-              table,
-              queue_id: op.queue_id,
-              status: 'ok',
-              server_id: data?.id,
-            });
-            processedCount++;
-
-          } else if (op.op === 'UPDATE') {
-            // Update by _local_id (idempotency key)
-            const { data, error } = await supabaseAdmin
-              .from(table)
-              .update(payload)
-              .eq('_local_id', localId)
-              .eq('clinic_id', clinicId)
-              .select('id')
-              .single();
-
-            if (error) {
-              // If no row found by _local_id, try upsert (record may have been
-              // created on another device that shared the _local_id)
-              if (error.code === 'PGRST116') {
-                const { data: upserted, error: uErr } = await supabaseAdmin
-                  .from(table)
-                  .upsert(payload, { onConflict: '_local_id' })
-                  .select('id')
-                  .single();
-
-                if (uErr) throw uErr;
-
-                results.push({
+            if (isCriticalTable(table)) {
+              const validation = validateBillingPayload(table, payload);
+              if (!validation.valid) {
+                return {
                   table,
                   queue_id: op.queue_id,
-                  status: 'ok',
-                  server_id: upserted?.id,
-                });
-                processedCount++;
-                continue;
+                  status: 'error' as const,
+                  error: `Validation failed: ${validation.error}`,
+                };
               }
-              throw error;
             }
 
-            await auditLog({
-              clinicId,
-              userId,
-              action: 'UPDATE',
-              table,
-              recordId: data?.id,
-              newData: payload,
-            });
+            const localId = String(payload._local_id || op.queue_id).trim();
+            payload._local_id = localId;
 
-            results.push({
-              table,
-              queue_id: op.queue_id,
-              status: 'ok',
-              server_id: data?.id,
-            });
-            processedCount++;
+            const existingRow = await dbQueryOne<any>(
+              `SELECT * FROM ${table} WHERE _local_id = ? LIMIT 1 ${isPostgresActive() ? 'FOR UPDATE' : ''}`,
+              [localId]
+            );
 
-          } else if (op.op === 'DELETE') {
-            // Soft delete — set deleted_at, never hard delete
-            const { data, error } = await supabaseAdmin
-              .from(table)
-              .update({ deleted_at: new Date().toISOString() })
-              .eq('_local_id', localId)
-              .eq('clinic_id', clinicId)
-              .select('id')
-              .single();
+            if (existingRow && existingRow.clinic_id && existingRow.clinic_id !== clinicId) {
+              return {
+                table,
+                queue_id: op.queue_id,
+                status: 'error' as const,
+                error: 'Unauthorized: Record belongs to another clinic',
+              };
+            }
 
-            if (error && error.code !== 'PGRST116') throw error;
+            const clientVersion = op.payload.sync_version !== undefined ? Number(op.payload.sync_version) : undefined;
+            if (
+              existingRow &&
+              clientVersion !== undefined &&
+              existingRow.sync_version !== undefined &&
+              Number(existingRow.sync_version) !== clientVersion
+            ) {
+              try {
+                await dbExecute(
+                  isPostgresActive()
+                    ? `INSERT INTO sync_conflicts (clinic_id, table_name, record_id, local_data, remote_data, conflict_type, resolution)
+                       VALUES (?, ?, ?::uuid, ?::jsonb, ?::jsonb, 'VERSION_MISMATCH', 'MANUAL_PENDING')`
+                    : `INSERT INTO sync_conflicts (id, clinic_id, table_name, record_id, local_data, remote_data, conflict_type, resolution)
+                       VALUES (?, ?, ?, ?, ?, ?, 'VERSION_MISMATCH', 'MANUAL_PENDING')`,
+                  isPostgresActive()
+                    ? [clinicId, table, existingRow.id, JSON.stringify(payload), JSON.stringify(existingRow)]
+                    : [uuidv4(), clinicId, table, existingRow.id || localId, JSON.stringify(payload), JSON.stringify(existingRow)]
+                );
+              } catch {
+                /* ignore if sync_conflicts absent */
+              }
+              return {
+                table,
+                queue_id: op.queue_id,
+                status: 'conflict' as const,
+                server_id: existingRow.id || localId,
+                expected_version: Number(existingRow.sync_version),
+                error: 'Version conflict detected; conflict logged for review',
+              };
+            }
 
-            await auditLog({
-              clinicId,
-              userId,
-              action: 'DELETE',
-              table,
-              recordId: data?.id,
-              oldData: payload,
-            });
+            if (op.op === 'INSERT') {
+              const saved = existingRow
+                ? existingRow
+                : await dbMutate({
+                    table,
+                    operation: 'INSERT',
+                    data: {
+                      id: uuidv4(),
+                      ...payload,
+                    },
+                  });
 
-            results.push({
-              table,
-              queue_id: op.queue_id,
-              status: 'ok',
-              server_id: data?.id,
-            });
-            processedCount++;
-          }
+              await auditLog({
+                clinicId,
+                userId,
+                action: 'CREATE',
+                table,
+                recordId: saved?.id,
+                newData: payload,
+              });
+
+              return {
+                table,
+                queue_id: op.queue_id,
+                status: 'ok' as const,
+                server_id: saved?.id || localId,
+              };
+            } else if (op.op === 'UPDATE') {
+              const saved = await dbMutate({
+                table,
+                operation: existingRow ? 'UPDATE' : 'INSERT',
+                data: existingRow ? payload : { id: uuidv4(), ...payload },
+              });
+
+              await auditLog({
+                clinicId,
+                userId,
+                action: 'UPDATE',
+                table,
+                recordId: saved?.id,
+                newData: payload,
+              });
+
+              return {
+                table,
+                queue_id: op.queue_id,
+                status: 'ok' as const,
+                server_id: saved?.id || existingRow?.id || localId,
+              };
+            } else {
+              // DELETE -> soft delete
+              if (existingRow) {
+                await dbMutate({
+                  table,
+                  operation: 'DELETE',
+                  data: { _local_id: localId },
+                });
+              }
+
+              await auditLog({
+                clinicId,
+                userId,
+                action: 'DELETE',
+                table,
+                recordId: existingRow?.id,
+                oldData: payload,
+              });
+
+              return {
+                table,
+                queue_id: op.queue_id,
+                status: 'ok' as const,
+                server_id: existingRow?.id,
+              };
+            }
+          });
+
+          results.push(outcome);
+          if (outcome.status === 'ok') processedCount++;
         } catch (opError: any) {
-          console.error(`[Sync Push] Error processing ${table}/${op.op}:`, opError.message);
           results.push({
             table,
             queue_id: op.queue_id,
@@ -269,9 +248,8 @@ syncRouter.post('/push', requireAuth, async (req: Request, res: Response, next: 
 });
 
 /* ═══════════════════════════════════════════════════════
-   GET /api/sync/pull — Delta pull for client
+   GET /api/sync/pull — Delta pull with per-table (updated_at, id) cursors
    ═══════════════════════════════════════════════════════ */
-
 syncRouter.get('/pull', requireAuth, async (req: Request, res: Response, next: NextFunction) => {
   try {
     const { since, tables: tablesStr } = pullQuerySchema.parse(req.query);
@@ -292,36 +270,57 @@ syncRouter.get('/pull', requireAuth, async (req: Request, res: Response, next: N
       });
     }
 
+    let cursorMap: Record<string, { ts: string; id: string }> = {};
+    if (typeof req.query.cursors === 'string') {
+      try {
+        cursorMap = JSON.parse(req.query.cursors);
+      } catch {
+        return res.status(400).json({ error: { message: 'Invalid cursors JSON', code: 'INVALID_CURSORS' } });
+      }
+    }
+
     const result: Record<string, unknown[]> = {};
+    const nextCursors: Record<string, { ts: string; id: string }> = {};
+    const minUuid = '00000000-0000-0000-0000-000000000000';
 
     await Promise.all(
       validTables.map(async (table) => {
+        assertSafeIdentifier(table, 'table');
+        const tsCol = isPostgresActive() ? 'updated_at' : 'COALESCE(updated_at, _updated_at)';
+        const idCol = isPostgresActive() ? 'id::text' : 'COALESCE(id, _local_id)';
+        const tableSince = cursorMap[table]?.ts || since;
+        const tableLastId = cursorMap[table]?.id || minUuid;
+
         try {
-          // Fetch all rows updated after `since` for this clinic
-          const { data, error } = await supabaseAdmin
-            .from(table)
-            .select('*')
-            .eq('clinic_id', clinicId)
-            .gt('updated_at', since)
-            .order('updated_at', { ascending: true })
-            .limit(1000); // Safety cap per table
+          const rows = await dbQuery<any>(
+            `SELECT * FROM ${table}
+             WHERE clinic_id = ?
+               AND (${tsCol} > ? OR (${tsCol} = ? AND ${idCol} > ?))
+             ORDER BY ${tsCol} ASC, ${idCol} ASC
+             LIMIT 1000`,
+            [clinicId, tableSince, tableSince, tableLastId]
+          );
 
-          if (error) {
-            console.error(`[Sync Pull] Error fetching ${table}:`, error.message);
-            result[table] = [];
-            return;
+          result[table] = rows;
+          if (rows.length > 0) {
+            const last = rows[rows.length - 1];
+            nextCursors[table] = {
+              ts: String(last.updated_at || last._updated_at || tableSince),
+              id: String(last.id || last._local_id || minUuid),
+            };
+          } else {
+            nextCursors[table] = { ts: tableSince, id: tableLastId };
           }
-
-          result[table] = data || [];
-        } catch (tableError: any) {
-          console.error(`[Sync Pull] Exception on ${table}:`, tableError.message);
+        } catch {
           result[table] = [];
+          nextCursors[table] = { ts: tableSince, id: tableLastId };
         }
       })
     );
 
     res.json({
       tables: result,
+      cursors: nextCursors,
       server_time: new Date().toISOString(),
     });
   } catch (err) {
@@ -332,17 +331,16 @@ syncRouter.get('/pull', requireAuth, async (req: Request, res: Response, next: N
 /* ═══════════════════════════════════════════════════════
    POST /api/sync/verify — Verify records exist on server
    ═══════════════════════════════════════════════════════ */
-
 syncRouter.post('/verify', requireAuth, async (req: Request, res: Response, next: NextFunction) => {
   try {
     const { local_ids } = verifyBodySchema.parse(req.body);
-    const clinicId = req.user!.clinic_id!;
+    const clinicId = req.user?.clinic_id;
+    if (!clinicId) {
+      return res.status(400).json({ error: { message: 'Clinic assignment is required', code: 'NO_CLINIC' } });
+    }
 
-    // Search across all syncable tables for these _local_ids
-    const verified: Array<{ _local_id: string; confirmed: boolean; table?: string }> = [];
-
-    // Batch check: query each table for any matching _local_ids
     const found = new Set<string>();
+    const placeholders = local_ids.map(() => '?').join(',');
 
     for (const table of [
       'suppliers', 'customers', 'medicines', 'medicine_batches',
@@ -350,49 +348,52 @@ syncRouter.post('/verify', requireAuth, async (req: Request, res: Response, next
       'expenses', 'shortbook', 'refill_reminders',
     ] as const) {
       try {
-        const { data, error } = await supabaseAdmin
-          .from(table)
-          .select('_local_id')
-          .eq('clinic_id', clinicId)
-          .in('_local_id', local_ids);
-
-        if (!error && data) {
-          for (const row of data) {
-            if (row._local_id) {
-              found.add(row._local_id);
-            }
-          }
+        const rows = await dbQuery<{ _local_id?: string }>(
+          `SELECT _local_id FROM ${table} WHERE clinic_id = ? AND _local_id IN (${placeholders})`,
+          [clinicId, ...local_ids]
+        );
+        for (const row of rows) {
+          if (row._local_id) found.add(row._local_id);
         }
       } catch {
-        // Continue checking other tables
+        /* continue */
       }
     }
 
-    for (const localId of local_ids) {
-      verified.push({
+    res.json({
+      verified: local_ids.map((localId) => ({
         _local_id: localId,
         confirmed: found.has(localId),
-      });
-    }
-
-    res.json({ verified });
+      })),
+    });
   } catch (err) {
     next(err);
   }
 });
 
 /* ═══════════════════════════════════════════════════════
-   GET /api/sync/conflicts — List unresolved conflicts for admin review
+   GET /api/sync/conflicts — List unresolved server-side conflicts
    ═══════════════════════════════════════════════════════ */
-
 syncRouter.get('/conflicts', requireAuth, async (req: Request, res: Response, next: NextFunction) => {
   try {
-    // This endpoint is informational — the actual conflict queue lives on the CLIENT.
-    // For admin review, clients can push their manual_review items to a server-side table.
-    // For now, return a placeholder response.
-    res.json({
-      message: 'Conflict data is stored client-side in sync_queue with status=manual_review. Use the verify endpoint to check specific records.',
-    });
+    const clinicId = req.user?.clinic_id;
+    if (!clinicId) {
+      return res.status(400).json({ error: { message: 'Clinic assignment is required', code: 'NO_CLINIC' } });
+    }
+
+    let conflicts: any[] = [];
+    try {
+      conflicts = await dbQuery(
+        `SELECT * FROM sync_conflicts
+         WHERE clinic_id = ? AND resolution = 'MANUAL_PENDING'
+         ORDER BY created_at DESC LIMIT 100`,
+        [clinicId]
+      );
+    } catch {
+      conflicts = [];
+    }
+
+    res.json({ conflicts, count: conflicts.length });
   } catch (err) {
     next(err);
   }

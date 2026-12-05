@@ -1,11 +1,14 @@
+import { v4 as uuidv4 } from 'uuid';
 import { resolveCloudStoreContext } from '../services/cloudStoreContext';
 import { transactionalRoute } from '../lib/transactionalRoute';
-import { beforePostgresCommit, localMutate, queryAll, queryOne, queryRaw, queryCount } from '../lib/postgresDb';
+import { localMutate, queryAll, queryOne, queryRaw, queryCount } from '../lib/postgresDb';
+import { dbQueryOne } from '../lib/repo';
 import { Router } from 'express';
 import { z } from 'zod';
 import { AppError } from '../lib/appError';
 import { requireAuth } from '../middleware/auth';
 import { requireRole } from '../middleware/rbac';
+import { billScanRateLimit } from '../middleware/security';
 import { supabaseAdmin } from '../config/supabase';
 import { createPurchaseSchema, updatePaymentSchema, csvRowSchema } from '../schemas/purchase.schema';
 import { InventoryPositionService } from '../services/inventoryPosition';
@@ -22,7 +25,7 @@ const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 
 purchasesRouter.get('/', requireAuth, async (req, res, next) => {
   try {
     const page = Math.max(1, parseInt(req.query.page as string) || 1);
-    const limit = Math.max(1, Math.min(parseInt(req.query.limit as string) || 20, 500));
+    const limit = Math.max(1, Math.min(parseInt(req.query.limit as string) || 20, 100));
     const supplier_id = req.query.supplier_id as string;
     const from = req.query.from as string;
     const to = req.query.to as string;
@@ -117,10 +120,11 @@ purchasesRouter.post('/', requireAuth, requireRole('OWNER'), transactionalRoute(
     let supplierObj: any = null;
     if (parsed.supplier_id) {
       const supp = await queryOne('suppliers', '(_local_id=? OR id=?) AND clinic_id=?', [parsed.supplier_id, parsed.supplier_id, clinicId]);
-      if (supp) {
-        supplierId = (supp as any).id;
-        supplierObj = supp;
+      if (!supp) {
+        throw new AppError(404, 'Supplier not found in this clinic', 'SUPPLIER_NOT_FOUND');
       }
+      supplierId = (supp as any).id;
+      supplierObj = supp;
     }
 
     // Insert purchase locally
@@ -155,12 +159,12 @@ purchasesRouter.post('/', requireAuth, requireRole('OWNER'), transactionalRoute(
     for (const { item, lineCalc } of calculatedLines) {
       const med = await queryOne('medicines', '(_local_id=? OR id=?) AND clinic_id=?', [item.medicine_id, item.medicine_id, clinicId]);
       if (!med) {
-        throw new Error(`Medicine not found for ID: ${item.medicine_id}`);
+        throw new AppError(404, `Medicine not found for ID: ${item.medicine_id}`, 'MEDICINE_NOT_FOUND');
       }
       const resolvedMedicineId = (med as any).id;
 
       // Evaluate procurement supplier scheme for effective unit cost & free stock
-      const schemeResult = SupplierSchemeEngine.evaluateInwardScheme({
+      const schemeResult = await SupplierSchemeEngine.evaluateInwardScheme({
         organizationId: organizationId || clinicId,
         supplierId,
         medicineId: resolvedMedicineId,
@@ -247,9 +251,16 @@ purchasesRouter.post('/', requireAuth, requireRole('OWNER'), transactionalRoute(
       }
 
       // Adjust Enterprise Inventory Position
-      beforePostgresCommit(() => { if (storeId && organizationId) {
-        try {
-          InventoryPositionService.adjustStock({
+      if (storeId && organizationId) {
+        const existingPos = await dbQueryOne(
+          `SELECT id FROM inventory_positions
+           WHERE organization_id = ? AND medicine_id = ? AND batch_id = ?
+             AND location_type = 'STORE' AND store_id = ? AND _deleted = 0
+           LIMIT 1`,
+          [organizationId, resolvedMedicineId, batchIdForLedger, storeId]
+        );
+        if (existingPos) {
+          await InventoryPositionService.adjustStock({
             organizationId,
             medicineId: resolvedMedicineId,
             batchId: batchIdForLedger,
@@ -257,8 +268,8 @@ purchasesRouter.post('/', requireAuth, requireRole('OWNER'), transactionalRoute(
             storeId,
             quantityDelta: effectiveReceivedQuantity,
           });
-        } catch {
-          InventoryPositionService.getOrCreatePosition({
+        } else {
+          await InventoryPositionService.getOrCreatePosition({
             organizationId,
             medicineId: resolvedMedicineId,
             batchId: batchIdForLedger,
@@ -267,7 +278,7 @@ purchasesRouter.post('/', requireAuth, requireRole('OWNER'), transactionalRoute(
             initialStock: newQuantityRemaining,
           });
         }
-      } });
+      }
 
       // Record Immutable Stock Ledger Movement
       await localMutate({
@@ -311,22 +322,36 @@ purchasesRouter.post('/', requireAuth, requireRole('OWNER'), transactionalRoute(
   }
 }));
 
+const updatePurchaseMetaSchema = z.object({
+  invoice_number: z.string().trim().min(1).max(120).optional(),
+  invoice_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+  notes: z.string().max(2000).optional().nullable(),
+}).refine((v) => v.invoice_number !== undefined || v.invoice_date !== undefined || v.notes !== undefined, {
+  message: 'At least one purchase field is required',
+});
+
 // PUT /api/purchases/:id
-purchasesRouter.put('/:id', requireAuth, requireRole('OWNER'), async (req, res, next) => {
+purchasesRouter.put('/:id', requireAuth, requireRole('OWNER', 'ADMIN', 'STORE_MANAGER', 'SUPER_ADMIN'), async (req, res, next) => {
   try {
     const clinicId = req.user!.clinic_id!;
-    const existing = await queryOne('purchases', '(_local_id=? OR id=?) AND clinic_id=?', [req.params.id, req.params.id, clinicId]);
+    const existing = await queryOne('purchases', '(_local_id=? OR id::text=?) AND clinic_id=?', [req.params.id, req.params.id, clinicId]);
     if (!existing) {
       return res.status(404).json({ error: 'Purchase not found' });
     }
     const localId = (existing as any)._local_id || (existing as any).id;
 
-    const { invoice_number, invoice_date, notes } = req.body;
+    const { invoice_number, invoice_date, notes } = updatePurchaseMetaSchema.parse(req.body);
     
     const data = await localMutate({
       table: 'purchases',
       operation: 'UPDATE',
-      data: { invoice_number, invoice_date, notes, _local_id: localId }
+      data: {
+        ...(invoice_number !== undefined ? { invoice_number } : {}),
+        ...(invoice_date !== undefined ? { invoice_date } : {}),
+        ...(notes !== undefined ? { notes } : {}),
+        clinic_id: clinicId,
+        _local_id: localId,
+      },
     });
 
     res.json({ data });
@@ -360,55 +385,94 @@ purchasesRouter.patch('/:id/payment', requireAuth, requireRole('OWNER'), async (
 });
 
 // POST /api/purchases/bill-scan (requires network — Anthropic AI)
-purchasesRouter.post('/bill-scan', requireAuth, async (req, res, next) => {
+purchasesRouter.post('/bill-scan', requireAuth, requireRole('OWNER', 'PHARMACIST', 'ADMIN', 'STORE_MANAGER', 'SUPER_ADMIN'), billScanRateLimit, async (req, res, next) => {
   try {
     const { imageBase64, mimeType } = req.body;
     if (!imageBase64 || !mimeType) {
       return res.status(400).json({ error: 'imageBase64 and mimeType are required' });
     }
+    const cleanMime = String(mimeType).toLowerCase().trim();
+    const mimeToExt: Record<string, string> = {
+      'image/jpeg': 'jpg',
+      'image/jpg': 'jpg',
+      'image/png': 'png',
+      'image/webp': 'webp',
+    };
+    const ext = mimeToExt[cleanMime];
+    if (!ext) {
+      return res.status(400).json({ error: 'Unsupported MIME type. Allowed: image/jpeg, image/png, image/webp' });
+    }
+    if (!process.env.ANTHROPIC_API_KEY || process.env.ANTHROPIC_API_KEY === 'insert-claude-key') {
+      throw new AppError(503, 'Bill OCR scanning service is not configured', 'OCR_NOT_CONFIGURED');
+    }
 
     const buffer = Buffer.from(imageBase64, 'base64');
-    const filename = `${new Date().getTime()}.jpg`;
+    if (!buffer.length || buffer.length > 5 * 1024 * 1024) {
+      return res.status(400).json({ error: 'Uploaded image must be between 1 byte and 5MB' });
+    }
+    const isJpeg = ext === 'jpg' && buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff;
+    const isPng = ext === 'png' && buffer.length >= 8 && buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47;
+    const isWebp = ext === 'webp' && buffer.length >= 12 && buffer.subarray(0, 4).toString('ascii') === 'RIFF' && buffer.subarray(8, 12).toString('ascii') === 'WEBP';
+    if (!isJpeg && !isPng && !isWebp) {
+      return res.status(400).json({ error: 'Uploaded image bytes do not match declared MIME type' });
+    }
+    const filename = `${Date.now()}.${ext}`;
     
-    // Upload image
-    const { data: uploadData, error: uploadError } = await supabaseAdmin.storage
+    // Upload image privately and return a time-limited signed URL instead of exposing a public object path
+    const objectPath = `${req.user!.clinic_id!}/${filename}`;
+    const { error: uploadError } = await supabaseAdmin.storage
       .from('purchase-bills')
-      .upload(`${req.user!.clinic_id!}/${filename}`, buffer, { contentType: mimeType });
+      .upload(objectPath, buffer, { contentType: cleanMime });
 
     if (uploadError) throw uploadError;
 
-    const bill_image_url = `${process.env.SUPABASE_URL}/storage/v1/object/public/purchase-bills/${req.user!.clinic_id!}/${filename}`;
+    const { data: signedData } = await supabaseAdmin.storage
+      .from('purchase-bills')
+      .createSignedUrl(objectPath, 3600);
+    const bill_image_url = signedData?.signedUrl || null;
 
-    const anthropic = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
+    const anthropic = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY, timeout: 30000, maxRetries: 1 });
 
-    const response = await anthropic.messages.create({
-      model: 'claude-3-7-sonnet-20250219',
-      max_tokens: 2000,
-      system: 'You are a pharmacy bill parser. Extract structured data.',
-      messages: [
-        {
-          role: 'user',
-          content: [
-            {
-              type: 'image',
-              source: { type: 'base64', media_type: mimeType as any, data: imageBase64 }
-            },
-            {
-              type: 'text',
-              text: "Extract: supplier name, invoice number, invoice date (YYYY-MM-DD), and all line items: medicine name, batch number, expiry date (YYYY-MM-DD), quantity, MRP, purchase price, GST rate. Return ONLY valid JSON, no markdown."
-            }
-          ]
-        }
-      ]
-    });
+    let response;
+    try {
+      response = await anthropic.messages.create({
+        model: 'claude-3-7-sonnet-20250219',
+        max_tokens: 2000,
+        system: 'You are a pharmacy bill parser. Extract structured data.',
+        messages: [
+          {
+            role: 'user',
+            content: [
+              {
+                type: 'image',
+                source: { type: 'base64', media_type: (cleanMime === 'image/jpg' ? 'image/jpeg' : cleanMime) as any, data: imageBase64 }
+              },
+              {
+                type: 'text',
+                text: "Extract: supplier name, invoice number, invoice date (YYYY-MM-DD), and all line items: medicine name, batch number, expiry date (YYYY-MM-DD), quantity, MRP, purchase price, GST rate. Return ONLY valid JSON, no markdown."
+              }
+            ]
+          }
+        ]
+      });
+    } catch (providerErr: any) {
+      const msg = String(providerErr?.message || 'OCR provider failed');
+      const isTimeout = /timeout|abort/i.test(msg);
+      throw new AppError(isTimeout ? 504 : 502, `OCR extraction failed: ${msg}`, isTimeout ? 'OCR_TIMEOUT' : 'OCR_PROVIDER_ERROR');
+    }
 
     // Remove markdown fences from claude output
-    let text = (response.content[0] as any).text.trim();
+    let text = ((response.content[0] as any)?.text || '').trim();
     if (text.startsWith('```json')) text = text.replace(/^```json/, '');
     if (text.startsWith('```')) text = text.replace(/^```/, '');
     if (text.endsWith('```')) text = text.replace(/```$/, '');
-    
-    const parsedData = JSON.parse(text.trim());
+
+    let parsedData: unknown;
+    try {
+      parsedData = JSON.parse(text.trim());
+    } catch {
+      throw new AppError(422, 'OCR response could not be parsed as valid bill JSON', 'OCR_PARSE_FAILED');
+    }
 
     res.json({ data: { bill_image_url, extracted: parsedData } });
   } catch (err) {
@@ -417,11 +481,14 @@ purchasesRouter.post('/bill-scan', requireAuth, async (req, res, next) => {
 });
 
 // POST /api/purchases/import-csv
-purchasesRouter.post('/import-csv', requireAuth, requireRole('OWNER'), upload.single('file'), async (req, res, next) => {
+purchasesRouter.post('/import-csv', requireAuth, requireRole('OWNER', 'SUPER_ADMIN'), upload.single('file'), async (req, res, next) => {
   try {
     if (!req.file) return res.status(400).json({ error: 'No CSV file uploaded' });
 
     const records = parseCsv(req.file.buffer, { columns: true, skip_empty_lines: true });
+    const clinicId = req.user!.clinic_id!;
+    const clinicRow: any = await queryOne('clinics', '(id = ? OR _local_id = ?)', [clinicId, clinicId]);
+    const organizationId = clinicRow?.organization_id || null;
 
     let success = 0;
     let failed = 0;
@@ -436,30 +503,37 @@ purchasesRouter.post('/import-csv', requireAuth, requireRole('OWNER'), upload.si
         const lastDay = new Date(Number(yyyy), Number(mm), 0).getDate();
         const expiryIso = `${yyyy}-${mm.padStart(2, '0')}-${lastDay.toString().padStart(2, '0')}`;
 
-        // Create medicine locally
-        const med = await localMutate({
+        // Deduplicate existing medicine within clinic/org before inserting
+        const existingMed: any = await queryOne(
+          'medicines',
+          'clinic_id = ? AND LOWER(TRIM(name)) = LOWER(TRIM(?)) AND deleted_at IS NULL',
+          [clinicId, validated.medicine_name]
+        );
+        const med = existingMed || (await localMutate({
           table: 'medicines',
           operation: 'INSERT',
           data: {
-            clinic_id: req.user!.clinic_id!,
-            name: validated.medicine_name,
+            clinic_id: clinicId,
+            organization_id: organizationId,
+            name: validated.medicine_name.trim(),
             generic_name: validated.generic_name || null,
             manufacturer: validated.manufacturer || null,
             gst_rate: validated.gst_rate,
             is_active: true,
           }
-        });
+        }));
 
         // Create batch locally
         await localMutate({
           table: 'medicine_batches',
           operation: 'INSERT',
           data: {
-            clinic_id: req.user!.clinic_id!,
-            medicine_id: med.id,
+            clinic_id: clinicId,
+            organization_id: organizationId,
+            medicine_id: med.id || med._local_id,
             batch_number: validated.batch_number,
             expiry_date: expiryIso,
-            quantity_received: validated.quantity,
+            quantity_in: validated.quantity,
             quantity_remaining: validated.quantity,
             purchase_price: validated.purchase_price,
             mrp: validated.mrp,
@@ -493,19 +567,47 @@ purchasesRouter.get('/purchase-orders', requireAuth, async (req, res, next) => {
   }
 });
 
+const legacyPoLineSchema = z.object({
+  medicine_id: z.string().min(1).optional(),
+  medicine_name: z.string().trim().min(1).max(200).optional(),
+  quantity: z.number().finite().positive(),
+  unit_price: z.number().finite().min(0).optional(),
+}).refine((l) => Boolean(l.medicine_id || l.medicine_name), {
+  message: 'Each PO line requires medicine_id or medicine_name',
+});
+
+const legacyPoSchema = z.object({
+  supplier_id: z.string().min(1).optional(),
+  notes: z.string().max(2000).optional().nullable(),
+  lines: z.array(legacyPoLineSchema).min(1).max(500),
+});
+
+const ALLOWED_LEGACY_PO_TRANSITIONS: Record<string, Set<string>> = {
+  DRAFT: new Set(['SUBMITTED', 'APPROVED', 'SENT', 'CANCELLED']),
+  SUBMITTED: new Set(['APPROVED', 'SENT', 'CANCELLED']),
+  APPROVED: new Set(['SENT', 'ORDERED', 'CANCELLED']),
+  SENT: new Set(['CANCELLED']),
+  ORDERED: new Set(['CANCELLED']),
+  RECEIVED: new Set(['CLOSED']),
+};
+
 // POST /api/purchases/purchase-orders
 purchasesRouter.post('/purchase-orders', requireAuth, requireRole('OWNER'), async (req, res, next) => {
   try {
-    const { supplier_id, notes, lines } = req.body;
-    const count = await queryCount('purchase_orders', 'clinic_id = ?', [req.user!.clinic_id!]);
-    const poNumber = `PO-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${String(count + 1).padStart(4, '0')}`;
-    
+    const clinicId = req.user!.clinic_id!;
+    const { supplier_id, notes, lines } = legacyPoSchema.parse(req.body);
+    if (supplier_id) {
+      const supp = await queryOne('suppliers', '(_local_id=? OR id=?) AND clinic_id=?', [supplier_id, supplier_id, clinicId]);
+      if (!supp) throw new AppError(404, 'Supplier not found in this clinic', 'SUPPLIER_NOT_FOUND');
+    }
+    const poNumber = `PO-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${uuidv4().slice(0, 8).toUpperCase()}`;
+
     const data = await localMutate({
       table: 'purchase_orders',
       operation: 'INSERT',
       data: {
-        clinic_id: req.user!.clinic_id!,
-        supplier_id,
+        clinic_id: clinicId,
+        supplier_id: supplier_id || null,
         po_number: poNumber,
         status: 'DRAFT',
         order_date: new Date().toISOString().slice(0, 10),
@@ -513,7 +615,7 @@ purchasesRouter.post('/purchase-orders', requireAuth, requireRole('OWNER'), asyn
         lines_json: JSON.stringify(lines || [])
       }
     });
-    
+
     res.status(201).json({ data });
   } catch (err) {
     next(err);
@@ -530,7 +632,15 @@ purchasesRouter.patch('/purchase-orders/:id/status', requireAuth, requireRole('O
     }
     const localId = (existing as any)._local_id || (existing as any).id;
 
-    const { status } = req.body;
+    const { status } = z
+      .object({ status: z.enum(['DRAFT', 'SUBMITTED', 'APPROVED', 'SENT', 'ORDERED', 'RECEIVED', 'CLOSED', 'CANCELLED']) })
+      .parse(req.body);
+    const currentStatus = String((existing as any).status || 'DRAFT').toUpperCase();
+    const allowed = ALLOWED_LEGACY_PO_TRANSITIONS[currentStatus];
+    if (status !== currentStatus && (!allowed || !allowed.has(status))) {
+      throw new AppError(409, `Invalid purchase order status transition from ${currentStatus} to ${status}`, 'INVALID_STATUS_TRANSITION');
+    }
+
     const data = await localMutate({
       table: 'purchase_orders',
       operation: 'UPDATE',
@@ -617,9 +727,16 @@ purchasesRouter.post('/purchase-returns', requireAuth, requireRole('OWNER'), tra
       // Adjust Enterprise Inventory Position
       const batchStoreId = (batch as any).store_id || null;
       const batchOrgId = (batch as any).organization_id || null;
-      beforePostgresCommit(() => { if (batchStoreId && batchOrgId) {
-        try {
-          InventoryPositionService.adjustStock({
+      if (batchStoreId && batchOrgId) {
+        const existingPos = await dbQueryOne(
+          `SELECT id FROM inventory_positions
+           WHERE organization_id = ? AND medicine_id = ? AND batch_id = ?
+             AND location_type = 'STORE' AND store_id = ? AND _deleted = 0
+           LIMIT 1`,
+          [batchOrgId, (batch as any).medicine_id, (batch as any).id || (batch as any)._local_id, batchStoreId]
+        );
+        if (existingPos) {
+          await InventoryPositionService.adjustStock({
             organizationId: batchOrgId,
             medicineId: (batch as any).medicine_id,
             batchId: (batch as any).id || (batch as any)._local_id,
@@ -627,10 +744,8 @@ purchasesRouter.post('/purchase-returns', requireAuth, requireRole('OWNER'), tra
             storeId: batchStoreId,
             quantityDelta: -ln.quantity,
           });
-        } catch {
-          // ignore if position not initialized
         }
-      } });
+      }
 
       // Insert Immutable Stock Ledger Movement
       await localMutate({

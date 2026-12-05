@@ -1,5 +1,5 @@
-import { localDb } from '../local-db';
 import { Money } from '../lib/money';
+import { dbQueryOne } from '../lib/repo';
 import { PriceBookService } from './commercial/priceBookService';
 import { MarginGuard } from './commercial/marginGuard';
 
@@ -44,15 +44,12 @@ export interface ResolvedPriceSnapshot {
 }
 
 export class PricingService {
-  /**
-   * Maximum discount percentage allowed without supervisor override
-   */
   private static readonly MAX_UNSUPERVISED_DISCOUNT_PCT = 15.0;
 
   /**
-   * Resolves price snapshot for a given product and line quantity using the Commercial Engine hierarchy
+   * Resolves price snapshot for a given product and line quantity using the Commercial Engine hierarchy.
    */
-  static resolvePrice(context: PriceResolveContext): ResolvedPriceSnapshot {
+  static async resolvePrice(context: PriceResolveContext): Promise<ResolvedPriceSnapshot> {
     const {
       organizationId,
       storeId,
@@ -68,8 +65,7 @@ export class PricingService {
       manualUnitPrice,
     } = context;
 
-    // 1. Resolve Price Hierarchy (Store > Region > Org > Customer Group > Master)
-    const hierarchy = PriceBookService.resolveHierarchy({
+    const hierarchy = await PriceBookService.resolveHierarchy({
       organizationId,
       storeId,
       regionId,
@@ -80,15 +76,19 @@ export class PricingService {
       conversionFactor,
     });
 
-    // Fetch GST Rate
-    const medRow: any = localDb
-      .prepare('SELECT gst_rate FROM medicines WHERE (id = ? OR _local_id = ?) AND _deleted = 0')
-      .get(medicineId, medicineId);
+    const medRow = await dbQueryOne<{ gst_rate?: number }>(
+      `SELECT gst_rate FROM medicines
+       WHERE (id = ? OR _local_id = ?) AND _deleted = 0
+         AND (organization_id = ? OR clinic_id IN (SELECT clinic_id FROM stores WHERE organization_id = ? AND _deleted = 0))
+       LIMIT 1`,
+      [medicineId, medicineId, organizationId, organizationId],
+    );
     const gstRate = Number(medRow?.gst_rate ?? 12);
 
-    const effectiveBasePricePaise = manualUnitPrice != null
-      ? Money.toPaise(manualUnitPrice * conversionFactor)
-      : hierarchy.basePricePaise;
+    const effectiveBasePricePaise =
+      manualUnitPrice != null
+        ? Money.toPaise(manualUnitPrice * conversionFactor)
+        : hierarchy.basePricePaise;
 
     const mrpPaise = hierarchy.mrpPaise;
     const mrp = Money.toRupees(mrpPaise);
@@ -99,8 +99,7 @@ export class PricingService {
     const effectiveUnitPrice = Money.round2(unitSellingPrice * (1 - discountPct / 100));
     const effectiveUnitPricePaise = Money.toPaise(effectiveUnitPrice);
 
-    // 2. Margin Guard and Approval Evaluation
-    const marginEval = MarginGuard.evaluate({
+    const marginEval = await MarginGuard.evaluate({
       organizationId,
       storeId,
       medicineId,
@@ -111,12 +110,14 @@ export class PricingService {
       conversionFactor,
     });
 
-    const requiresSupervisorApproval = marginEval.requiresSupervisorApproval || (discountPct > this.MAX_UNSUPERVISED_DISCOUNT_PCT);
-    const approvalReason = marginEval.approvalReason || (discountPct > this.MAX_UNSUPERVISED_DISCOUNT_PCT
-      ? `Discount of ${discountPct}% exceeds standard authorization threshold (${this.MAX_UNSUPERVISED_DISCOUNT_PCT}%)`
-      : undefined);
+    const requiresSupervisorApproval =
+      marginEval.requiresSupervisorApproval || discountPct > this.MAX_UNSUPERVISED_DISCOUNT_PCT;
+    const approvalReason =
+      marginEval.approvalReason ||
+      (discountPct > this.MAX_UNSUPERVISED_DISCOUNT_PCT
+        ? `Discount of ${discountPct}% exceeds standard authorization threshold (${this.MAX_UNSUPERVISED_DISCOUNT_PCT}%)`
+        : undefined);
 
-    // 3. Exact Money GST Calculation
     const lineCalc = Money.calculateLineItem({
       quantity,
       unitPrice: unitSellingPrice,

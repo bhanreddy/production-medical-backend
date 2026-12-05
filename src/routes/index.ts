@@ -1,12 +1,11 @@
 import { Router } from 'express';
+import { requireValidUUID } from '../middleware/security';
 import { adminRouter } from './admin';
-import authRoutes from './auth.routes';
 import { requireAuth } from '../middleware/auth';
-import { localDb } from '../local-db';
+import { isPostgresActive, dbQueryOne } from '../lib/repo';
 import { ensureCloudReferenceCatalog, invalidateCloudReferenceCatalog } from '../services/cloudReferenceCatalog';
 
 // Import all operational routers
-import { healthRouter } from './health';
 import { authRouter } from './auth';
 import salesRouter from './sales';
 import purchasesRouter from './purchases';
@@ -49,26 +48,48 @@ routes.use((req, res, next) => {
   });
   next();
 });
-routes.use(['/procurement', '/commercial', '/prescriptions', '/patients', '/doctors', '/orders', '/barcodes'], requireAuth, async (req, _res, next) => {
+routes.use(['/procurement', '/commercial', '/prescriptions', '/patients', '/doctors', '/orders', '/barcodes'], (req, res, next) => {
+  if (
+    req.baseUrl.endsWith('/orders') &&
+    req.method === 'GET' &&
+    /^\/[^/]+\/tracking\/?$/i.test(req.path) &&
+    typeof req.query.t === 'string' &&
+    req.query.t.length > 0
+  ) {
+    return next();
+  }
+  return requireAuth(req, res, next);
+}, async (req, _res, next) => {
   try {
-    if (process.env.NODE_ENV === 'test' && process.env.CLOUD_REFERENCE_CATALOG_ENABLED !== 'true') return next();
+    if (!req.user) return next();
+    if (isPostgresActive() || process.env.CLOUD_REFERENCE_CATALOG_ENABLED !== 'true') return next();
     if (req.user?.clinic_id) {
-      const clinic = localDb.prepare('SELECT organization_id FROM clinics WHERE id = ? OR _local_id = ?').get(req.user.clinic_id, req.user.clinic_id) as { organization_id?: string } | undefined;
+      const clinic = await dbQueryOne<{ organization_id?: string }>(
+        'SELECT organization_id FROM clinics WHERE id = ? OR _local_id = ? LIMIT 1',
+        [req.user.clinic_id, req.user.clinic_id]
+      );
       await ensureCloudReferenceCatalog(req.user.clinic_id, clinic?.organization_id || req.user.clinic_id);
     }
     next();
   } catch (error) { next(error); }
 });
 
-// Public routes
-routes.use('/auth', authRoutes);
-routes.use('/health', healthRouter);
-
-// Protected routes (Phase 2)
-// routes.use(authenticateJWT);
-
-// Mount operational routes
+// Unified Auth routes (includes /login, /register, /refresh, /logout, /me, /invite)
 routes.use('/auth', authRouter);
+for (const uuidRouter of [
+  adminRouter,
+  salesRouter,
+  purchasesRouter,
+  expensesRouter,
+  suppliersRouter,
+  customersRouter,
+  clinicsRouter,
+  billsRouter,
+  shortbookRouter,
+]) {
+  uuidRouter.param('id', requireValidUUID);
+}
+
 routes.use('/admin', adminRouter);
 routes.use('/sales', salesRouter);
 routes.use('/purchases', purchasesRouter);

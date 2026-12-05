@@ -3,6 +3,7 @@ import { requireAuth } from '../middleware/auth';
 import { requireRole } from '../middleware/rbac';
 import { supabaseAdmin } from '../config/supabase';
 import { env } from '../config/env';
+import { logger } from '../lib/logger';
 import {
   makeClinicMerchantOrderId,
   phonePeCreateCheckoutPay,
@@ -59,6 +60,9 @@ subscriptionsRouter.get('/current', requireAuth, async (req, res, next) => {
 subscriptionsRouter.post('/create', requireAuth, requireRole('OWNER'), async (req, res, next) => {
   try {
     const { plan_name, billing_cycle = 'monthly' } = req.body;
+    if (typeof plan_name !== 'string' || !plan_name.trim()) {
+      return res.status(400).json({ error: { message: 'Valid plan_name is required' } });
+    }
     const cycle = billing_cycle === 'annual' ? 'annual' : 'monthly';
 
     const redirectUrl = env.PHONEPE_CLINIC_REDIRECT_URL?.trim();
@@ -217,15 +221,24 @@ subscriptionsRouter.post('/verify-payment', requireAuth, requireRole('OWNER'), a
     const latest = st.paymentDetails?.filter((p) => p.state === 'COMPLETED').pop();
     const txId = latest?.transactionId ?? st.orderId ?? merchantOrderId;
 
-    const { data: plan } = await supabaseAdmin
+    const { data: plan, error: planErr } = await supabaseAdmin
       .from('subscription_plans')
       .select('price_monthly, price_annual')
       .eq('name', row.plan_name)
       .single();
 
-    const amountInr = plan
-      ? amountPaiseForClinicPlan(plan, row.billing_cycle === 'annual' ? 'annual' : 'monthly') / 100
-      : 0;
+    if (planErr || !plan) {
+      return res.status(503).json({ error: { message: 'Subscription plan lookup unavailable' } });
+    }
+
+    const expectedPaise = amountPaiseForClinicPlan(plan, row.billing_cycle === 'annual' ? 'annual' : 'monthly');
+    const paidPaise = typeof st.amount === 'number' ? st.amount : latest?.amount;
+    if (typeof paidPaise === 'number' && paidPaise < expectedPaise) {
+      return res.status(409).json({
+        error: { message: 'Verified PhonePe paid amount is less than subscription plan price' },
+      });
+    }
+    const amountInr = expectedPaise / 100;
 
     await finalizeClinicPhonePePayment(
       supabaseAdmin,
@@ -327,7 +340,8 @@ subscriptionsRouter.post('/webhook', async (req, res, next) => {
         state?: string;
         merchantOrderId?: string;
         orderId?: string;
-        paymentDetails?: Array<{ state?: string; transactionId?: string }>;
+        amount?: number;
+        paymentDetails?: Array<{ state?: string; transactionId?: string; amount?: number }>;
       };
     };
 
@@ -347,7 +361,10 @@ subscriptionsRouter.post('/webhook', async (req, res, next) => {
       .eq('payment_merchant_order_id', p.merchantOrderId)
       .maybeSingle();
 
-    if (selErr || !row) {
+    if (selErr) {
+      return res.status(503).json({ error: 'Temporary database lookup error' });
+    }
+    if (!row) {
       return res.status(200).json({ ok: true, note: 'no subscription row' });
     }
 
@@ -358,15 +375,21 @@ subscriptionsRouter.post('/webhook', async (req, res, next) => {
     const latest = p.paymentDetails?.filter((x) => x.state === 'COMPLETED').pop();
     const txId = latest?.transactionId ?? p.orderId ?? p.merchantOrderId;
 
-    const { data: plan } = await supabaseAdmin
+    const { data: plan, error: planErr } = await supabaseAdmin
       .from('subscription_plans')
       .select('price_monthly, price_annual')
       .eq('name', row.plan_name)
       .single();
+    if (planErr || !plan) {
+      return res.status(503).json({ error: 'Subscription plan lookup unavailable' });
+    }
 
-    const amountInr = plan
-      ? amountPaiseForClinicPlan(plan, row.billing_cycle === 'annual' ? 'annual' : 'monthly') / 100
-      : 0;
+    const expectedPaise = amountPaiseForClinicPlan(plan, row.billing_cycle === 'annual' ? 'annual' : 'monthly');
+    const paidPaise = typeof p.amount === 'number' ? p.amount : latest?.amount;
+    if (typeof paidPaise === 'number' && paidPaise < expectedPaise) {
+      return res.status(400).json({ error: 'Paid amount does not match subscription plan price' });
+    }
+    const amountInr = expectedPaise / 100;
 
     await finalizeClinicPhonePePayment(
       supabaseAdmin,
@@ -384,7 +407,7 @@ subscriptionsRouter.post('/webhook', async (req, res, next) => {
 
     res.status(200).json({ ok: true });
   } catch (err) {
-    console.error('PhonePe Webhook Error:', err);
+    logger.error('PhonePe Webhook Error', { message: err instanceof Error ? err.message : String(err) });
     res.status(500).json({ error: 'Internal Server Error' });
   }
 });

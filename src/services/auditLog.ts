@@ -1,4 +1,5 @@
 import { supabaseAdmin } from '../config/supabase';
+import { logger } from '../lib/logger';
 
 export interface AuditLogOptions {
   clinicId: string;
@@ -24,6 +25,6 @@ export const auditLog = async (options: AuditLogOptions) => {
   });
 
   if (error) {
-    console.error('Failed to write audit log', error);
+    logger.error('Failed to write audit log', { message: error.message });
   }
 };

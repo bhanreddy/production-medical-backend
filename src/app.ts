@@ -1,14 +1,28 @@
 import express from 'express';
+import fs from 'node:fs';
+import path from 'node:path';
 import cors from 'cors';
-import morgan from 'morgan';
+import { requestLogger } from './middleware/requestLogger';
 import dotenv from 'dotenv';
 import compression from 'compression';
-import { durableRuntime } from './middleware/durableRuntime';
 import { routes } from './routes';
+import { v1Router } from './v1';
 
 import { publicRouter } from './routes/public';
+import { healthRouter } from './routes/health';
+import { v1HealthRouter } from './v1/healthRouter';
 import { errorHandler } from './middleware/errorHandler';
-import { helmetConfig, authRateLimit, apiRateLimit, sanitizeInput, validateUUID } from './middleware/security';
+import { requireAuth } from './middleware/auth';
+import { AppError } from './lib/appError';
+import {
+  helmetConfig,
+  authRateLimit,
+  refreshRateLimit,
+  supervisorAuthRateLimit,
+  publicRateLimit,
+  apiRateLimit,
+  sanitizeInput,
+} from './middleware/security';
 import { initSentry, sentryErrorHandler } from './lib/sentry';
 
 if (process.env.NODE_ENV !== 'test') dotenv.config();
@@ -17,19 +31,17 @@ export function createApp(): express.Application {
   initSentry();
 
   const app = express();
-  if (process.env.X_ZOHO_CATALYST_LISTEN_PORT) app.set('trust proxy', 1);
+  const envTrustProxy = process.env.TRUST_PROXY;
+  if (envTrustProxy !== undefined && envTrustProxy !== '' && envTrustProxy !== 'false' && envTrustProxy !== '0') {
+    app.set('trust proxy', envTrustProxy === 'true' ? 1 : Number(envTrustProxy) || envTrustProxy);
+  } else if (process.env.X_ZOHO_CATALYST_LISTEN_PORT || process.env.RENDER || process.env.NODE_ENV === 'production') {
+    app.set('trust proxy', 1);
+  }
   // gzip holds small writes until its window fills, which would delay live events indefinitely.
   app.use(compression({
     filter: (req, res) =>
       !String(res.getHeader('Content-Type') ?? '').startsWith('text/event-stream') && compression.filter(req, res),
   }));
-
-  app.param('id', (req, res, next, id) => {
-    if (id !== 'returns' && !validateUUID(id)) {
-      return res.status(400).json({ error: { message: 'Invalid ID format' } });
-    }
-    next();
-  });
 
   // AppSail's edge handles preflights and injects CORS headers for Authorized Domains.
   // Adding them here as well produces duplicate headers that browsers reject.
@@ -49,7 +61,7 @@ export function createApp(): express.Application {
                 if (!origin || allowedOrigins.includes(origin)) {
                   callback(null, true);
                 } else {
-                  callback(new Error('Not allowed by CORS'));
+                  callback(new AppError(403, 'Not allowed by CORS', 'CORS_NOT_ALLOWED'));
                 }
               },
             },
@@ -61,13 +73,29 @@ export function createApp(): express.Application {
   app.use(express.json({ limit: '2mb' }));
   app.use(express.urlencoded({ limit: '2mb', extended: true }));
   app.use(sanitizeInput);
-  morgan.token('url', req => { const url = 'originalUrl' in req && typeof req.originalUrl === 'string' ? req.originalUrl : req.url || ''; return url.replace(/([?&]token=)[^&]+/gi, '$1[redacted]'); });
-  app.use(morgan('dev'));
+  app.use(requestLogger);
 
-  app.use('/public', publicRouter);
+  app.get('/api/openapi.json', requireAuth, (_req, res) => {
+    const candidates = [
+      path.resolve(process.cwd(), 'docs', 'openapi.json'),
+      path.resolve(__dirname, '..', 'docs', 'openapi.json'),
+    ];
+    const specPath = candidates.find((p) => fs.existsSync(p));
+    if (!specPath) {
+      return res.status(404).json({ error: { code: 'NOT_FOUND', message: 'OpenAPI specification not generated' } });
+    }
+    return res.type('application/json').sendFile(specPath);
+  });
+
+  app.use('/public', publicRateLimit, publicRouter);
 
   app.use(['/api/auth/login', '/api/auth/register'], authRateLimit);
-  app.use('/api', apiRateLimit, durableRuntime, routes);
+  app.use(['/api/auth/refresh', '/api/auth/logout'], refreshRateLimit);
+  app.use('/api/orders/:id/tracking', publicRateLimit);
+  app.use('/api/health', healthRouter);
+  app.use('/api/v1', v1HealthRouter);
+  app.use('/api/v1', apiRateLimit, v1Router);
+  app.use('/api', apiRateLimit, routes);
   app.use('/api', (_req, res) => res.status(404).json({ error: { code: 'NOT_FOUND', message: 'This API endpoint does not exist.' } }));
 
   sentryErrorHandler(app);

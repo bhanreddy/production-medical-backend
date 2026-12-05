@@ -39,15 +39,27 @@ export async function sendWhatsAppMessage(msg: WhatsAppMessage): Promise<boolean
       payload.template.headerValues = [msg.mediaUrl];
     }
 
-    await axios.post(`${INTERAKT_BASE}/message/`, payload, {
-      headers: {
-        Authorization: `Basic ${env.WHATSAPP_API_KEY}`,
-        'Content-Type': 'application/json',
-      },
-    });
+    const headers = {
+      Authorization: `Basic ${env.WHATSAPP_API_KEY}`,
+      'Content-Type': 'application/json',
+    };
+    const url = `${INTERAKT_BASE}/message/`;
 
-    logger.info('WhatsApp sent', { phone: msg.phoneNumber, template: msg.templateName });
-    return true;
+    let lastErr: any = null;
+    for (let attempt = 0; attempt <= 2; attempt++) {
+      try {
+        await axios.post(url, payload, { headers, timeout: 10000 });
+        logger.info('WhatsApp sent', { phone: msg.phoneNumber, template: msg.templateName });
+        return true;
+      } catch (err: any) {
+        lastErr = err;
+        const status = err?.response?.status;
+        const retryable = !status || status === 429 || status >= 500;
+        if (!retryable || attempt === 2) break;
+        await new Promise((r) => setTimeout(r, 300 * (attempt + 1)));
+      }
+    }
+    throw lastErr;
   } catch (err: any) {
     logger.error('WhatsApp failed', {
       phone: msg.phoneNumber,

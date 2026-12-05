@@ -1,5 +1,5 @@
-import { localDb } from '../local-db';
 import { AppError } from '../lib/appError';
+import { dbQueryOne, isPostgresActive, joinIdOrLocal } from '../lib/repo';
 
 export interface POSSessionContext {
   userId: string;
@@ -39,14 +39,14 @@ export class POSSessionService {
    * Authoritatively resolve POS session context from authenticated user and optional terminal headers.
    * Ensures frontend cannot spoof store or organization ownership.
    */
-  static resolveSession(params: {
+  static async resolveSession(params: {
     userId: string;
     clinicId?: string | null;
     requestedStoreId?: string | null;
     requestedCounterId?: string | null;
     requestedTerminalId?: string | null;
     deviceUuid?: string | null;
-  }): POSSessionContext {
+  }): Promise<POSSessionContext> {
     const {
       userId,
       clinicId = null,
@@ -56,32 +56,50 @@ export class POSSessionService {
       deviceUuid = null,
     } = params;
 
-    // 1. Fetch User Record
-    const userRow: any = localDb
-      .prepare('SELECT * FROM users WHERE id = ? OR _local_id = ?')
-      .get(userId, userId);
+    const userRow = await dbQueryOne<any>(
+      'SELECT * FROM users WHERE (id = ? OR _local_id = ?) AND _deleted = 0 LIMIT 1',
+      [userId, userId],
+    );
 
     if (!userRow) {
-      throw new AppError(401, 'Authenticated user not found in local POS directory', 'USER_NOT_FOUND');
+      throw new AppError(401, 'Authenticated user not found in POS directory', 'USER_NOT_FOUND');
+    }
+    if (userRow.is_active === false || userRow.is_active === 0) {
+      throw new AppError(403, 'User account is inactive', 'USER_INACTIVE');
     }
 
-    // 2. Resolve Organization Access
-    const clinicOrganization = clinicId ? localDb.prepare('SELECT organization_id FROM clinics WHERE id = ? OR _local_id = ?').get(clinicId, clinicId) as { organization_id?: string } | undefined : undefined;
-    const orgAccess: any = clinicOrganization?.organization_id
-      ? localDb.prepare('SELECT * FROM user_organization_access WHERE user_id = ? AND organization_id = ? AND is_active = 1 LIMIT 1').get(userId, clinicOrganization.organization_id)
-      : localDb.prepare('SELECT * FROM user_organization_access WHERE user_id = ? AND is_active = 1 LIMIT 1').get(userId);
+    const clinicOrganization = clinicId
+      ? await dbQueryOne<{ organization_id?: string | null }>(
+          'SELECT organization_id FROM clinics WHERE (id = ? OR _local_id = ?) AND _deleted = 0 LIMIT 1',
+          [clinicId, clinicId],
+        )
+      : undefined;
+
+    const orgAccess = clinicOrganization?.organization_id
+      ? await dbQueryOne<any>(
+          'SELECT * FROM user_organization_access WHERE user_id = ? AND organization_id = ? AND is_active = 1 AND _deleted = 0 LIMIT 1',
+          [userId, clinicOrganization.organization_id],
+        )
+      : await dbQueryOne<any>(
+          'SELECT * FROM user_organization_access WHERE user_id = ? AND is_active = 1 AND _deleted = 0 LIMIT 1',
+          [userId],
+        );
 
     let organizationId: string;
     let effectiveRole: string = userRow.role || 'CASHIER';
 
-    if (orgAccess) {
+    if (clinicOrganization?.organization_id && userRow.role === 'SUPER_ADMIN') {
+      organizationId = String(clinicOrganization.organization_id);
+    } else if (orgAccess) {
       organizationId = orgAccess.organization_id;
       effectiveRole = orgAccess.role || effectiveRole;
     } else {
-      // Fallback: Check clinic link if available
       const resolvedClinicId = clinicId || userRow.clinic_id;
-      const clinicRow: any = resolvedClinicId
-        ? localDb.prepare('SELECT organization_id FROM clinics WHERE id = ? OR _local_id = ?').get(resolvedClinicId, resolvedClinicId)
+      const clinicRow = resolvedClinicId
+        ? await dbQueryOne<{ organization_id?: string | null }>(
+            'SELECT organization_id FROM clinics WHERE (id = ? OR _local_id = ?) AND _deleted = 0 LIMIT 1',
+            [resolvedClinicId, resolvedClinicId],
+          )
         : null;
 
       if (clinicRow?.organization_id) {
@@ -91,43 +109,64 @@ export class POSSessionService {
       }
     }
 
-    const orgRow: any = localDb
-      .prepare('SELECT * FROM organizations WHERE id = ? OR _local_id = ?')
-      .get(organizationId, organizationId);
+    const orgRow = await dbQueryOne<any>(
+      'SELECT * FROM organizations WHERE (id = ? OR _local_id = ?) AND _deleted = 0 LIMIT 1',
+      [organizationId, organizationId],
+    );
 
-    // 3. Resolve Store Access
+    // 3. Resolve Store Access cleanly within organizationId
     let storeId: string;
     const isOrgAdmin = ['OWNER', 'SUPER_ADMIN', 'ORG_ADMIN', 'REGIONAL_MANAGER'].includes(effectiveRole);
 
     if (requestedStoreId) {
-      // Verify user has access to requested store
+      const candidateStore = await dbQueryOne<any>(
+        'SELECT * FROM stores WHERE (id = ? OR _local_id = ?) AND _deleted = 0 LIMIT 1',
+        [requestedStoreId, requestedStoreId],
+      );
+      if (!candidateStore) {
+        throw new AppError(404, 'Resolved store not found', 'STORE_NOT_FOUND');
+      }
+      if (String(candidateStore.organization_id || '') !== String(organizationId)) {
+        throw new AppError(403, 'Cross-organization store access denied', 'CROSS_STORE_ACCESS_DENIED');
+      }
+
       if (!isOrgAdmin) {
-        const storeAccess: any = localDb
-          .prepare('SELECT * FROM user_store_access WHERE user_id = ? AND (store_id = ? OR store_id IN (SELECT id FROM stores WHERE _local_id = ?)) AND is_active = 1')
-          .get(userId, requestedStoreId, requestedStoreId);
+        const storeAccess = await dbQueryOne<any>(
+          'SELECT * FROM user_store_access WHERE user_id = ? AND store_id = ? AND organization_id = ? AND is_active = 1 AND _deleted = 0 LIMIT 1',
+          [userId, candidateStore.id || candidateStore._local_id, organizationId],
+        );
 
         if (!storeAccess) {
-          throw new AppError(403, 'Cross-store access denied: User not assigned to requested store', 'CROSS_STORE_ACCESS_DENIED');
+          throw new AppError(
+            403,
+            'Cross-store access denied: User not assigned to requested store',
+            'CROSS_STORE_ACCESS_DENIED',
+          );
         }
         storeId = storeAccess.store_id;
         effectiveRole = storeAccess.role || effectiveRole;
       } else {
-        storeId = requestedStoreId;
+        storeId = candidateStore.id || candidateStore._local_id;
       }
     } else {
-      // Default Store Resolution
-      const userDefaultStore: any = localDb
-        .prepare('SELECT store_id, role FROM user_store_access WHERE user_id = ? AND organization_id = ? AND is_active = 1 ORDER BY is_default DESC LIMIT 1')
-        .get(userId, organizationId);
+      const userDefaultStore = await dbQueryOne<any>(
+        `SELECT usa.store_id, usa.role
+         FROM user_store_access usa
+         JOIN stores s ON ${joinIdOrLocal('usa.store_id', 's.id', 's._local_id')}
+         WHERE usa.user_id = ? AND usa.organization_id = ? AND usa.is_active = 1 AND usa._deleted = 0
+           AND s.organization_id = ? AND s._deleted = 0
+         ORDER BY usa.is_default DESC LIMIT 1`,
+        [userId, organizationId, organizationId],
+      );
 
       if (userDefaultStore) {
         storeId = userDefaultStore.store_id;
         effectiveRole = userDefaultStore.role || effectiveRole;
       } else {
-        const defaultStore: any = localDb
-          .prepare('SELECT id FROM stores WHERE organization_id = ? AND _deleted = 0 ORDER BY created_at ASC LIMIT 1')
-          .get(organizationId);
-
+        const defaultStore = await dbQueryOne<any>(
+          'SELECT id FROM stores WHERE organization_id = ? AND _deleted = 0 ORDER BY created_at ASC LIMIT 1',
+          [organizationId],
+        );
         if (!defaultStore) {
           throw new AppError(404, 'No active store found for organization', 'STORE_NOT_FOUND');
         }
@@ -135,17 +174,20 @@ export class POSSessionService {
       }
     }
 
-    const storeRow: any = localDb
-      .prepare('SELECT * FROM stores WHERE id = ? OR _local_id = ?')
-      .get(storeId, storeId);
+    const storeRow = await dbQueryOne<any>(
+      'SELECT * FROM stores WHERE (id = ? OR _local_id = ?) AND _deleted = 0 LIMIT 1',
+      [storeId, storeId],
+    );
 
     if (!storeRow) {
       throw new AppError(404, 'Resolved store not found', 'STORE_NOT_FOUND');
     }
 
-    if (storeRow.organization_id !== organizationId || storeRow._deleted) {
+    if (String(storeRow.organization_id || '') !== String(organizationId)) {
       throw new AppError(403, 'Cross-organization store access denied', 'CROSS_STORE_ACCESS_DENIED');
     }
+
+    const resolvedStorePk = storeRow.id || storeRow._local_id;
 
     // 4. Resolve Counter Context
     let counterId: string | null = null;
@@ -153,9 +195,10 @@ export class POSSessionService {
     let counterName: string | null = null;
 
     if (requestedCounterId) {
-      const counterRow: any = localDb
-        .prepare('SELECT * FROM counters WHERE (id = ? OR _local_id = ? OR counter_code = ?) AND store_id = ? AND _deleted = 0')
-        .get(requestedCounterId, requestedCounterId, requestedCounterId, storeRow.id);
+      const counterRow = await dbQueryOne<any>(
+        'SELECT * FROM counters WHERE (id = ? OR _local_id = ? OR counter_code = ?) AND store_id = ? AND _deleted = 0 LIMIT 1',
+        [requestedCounterId, requestedCounterId, requestedCounterId, resolvedStorePk],
+      );
       if (counterRow) {
         counterId = counterRow.id || counterRow._local_id;
         counterCode = counterRow.counter_code;
@@ -163,9 +206,10 @@ export class POSSessionService {
       }
     }
     if (!counterId) {
-      const defaultCounter: any = localDb
-        .prepare('SELECT * FROM counters WHERE store_id = ? AND _deleted = 0 ORDER BY created_at ASC LIMIT 1')
-        .get(storeRow.id);
+      const defaultCounter = await dbQueryOne<any>(
+        'SELECT * FROM counters WHERE store_id = ? AND _deleted = 0 ORDER BY created_at ASC LIMIT 1',
+        [resolvedStorePk],
+      );
       if (defaultCounter) {
         counterId = defaultCounter.id || defaultCounter._local_id;
         counterCode = defaultCounter.counter_code;
@@ -180,9 +224,10 @@ export class POSSessionService {
     let resolvedDeviceUuid: string | null = deviceUuid;
 
     if (deviceUuid) {
-      const terminalRow: any = localDb
-        .prepare('SELECT * FROM terminals WHERE device_uuid = ? AND store_id = ? AND _deleted = 0')
-        .get(deviceUuid, storeRow.id);
+      const terminalRow = await dbQueryOne<any>(
+        'SELECT * FROM terminals WHERE device_uuid = ? AND store_id = ? AND _deleted = 0 LIMIT 1',
+        [deviceUuid, resolvedStorePk],
+      );
       if (terminalRow) {
         terminalId = terminalRow.id || terminalRow._local_id;
         terminalCode = terminalRow.terminal_code;
@@ -190,9 +235,10 @@ export class POSSessionService {
       }
     }
     if (!terminalId && requestedTerminalId) {
-      const terminalRow: any = localDb
-        .prepare('SELECT * FROM terminals WHERE (id = ? OR _local_id = ? OR terminal_code = ?) AND store_id = ? AND _deleted = 0')
-        .get(requestedTerminalId, requestedTerminalId, requestedTerminalId, storeRow.id);
+      const terminalRow = await dbQueryOne<any>(
+        'SELECT * FROM terminals WHERE (id = ? OR _local_id = ? OR terminal_code = ?) AND store_id = ? AND _deleted = 0 LIMIT 1',
+        [requestedTerminalId, requestedTerminalId, requestedTerminalId, resolvedStorePk],
+      );
       if (terminalRow) {
         terminalId = terminalRow.id || terminalRow._local_id;
         terminalCode = terminalRow.terminal_code;
@@ -201,9 +247,10 @@ export class POSSessionService {
       }
     }
     if (!terminalId) {
-      const defaultTerminal: any = localDb
-        .prepare('SELECT * FROM terminals WHERE store_id = ? AND _deleted = 0 ORDER BY created_at ASC LIMIT 1')
-        .get(storeRow.id);
+      const defaultTerminal = await dbQueryOne<any>(
+        'SELECT * FROM terminals WHERE store_id = ? AND _deleted = 0 ORDER BY created_at ASC LIMIT 1',
+        [resolvedStorePk],
+      );
       if (defaultTerminal) {
         terminalId = defaultTerminal.id || defaultTerminal._local_id;
         terminalCode = defaultTerminal.terminal_code;
@@ -227,11 +274,16 @@ export class POSSessionService {
       canSupervisorApprove: canSupervisor,
     };
 
-    // 7. Sync & Connection Status
-    const unsyncedCountRow: any = localDb
-      .prepare('SELECT COUNT(*) as count FROM sync_queue')
-      .get();
-    const hasPendingSync = (unsyncedCountRow?.count || 0) > 0;
+    // 7. Sync & Connection Status (SQLite sync_queue exists only in offline mode)
+    let hasPendingSync = false;
+    if (!isPostgresActive()) {
+      try {
+        const unsyncedCountRow = await dbQueryOne<{ count?: number }>('SELECT COUNT(*) as count FROM sync_queue');
+        hasPendingSync = Number(unsyncedCountRow?.count || 0) > 0;
+      } catch {
+        hasPendingSync = false;
+      }
+    }
 
     return {
       userId: userRow.id || userRow._local_id,
@@ -241,7 +293,7 @@ export class POSSessionService {
       organizationName: orgRow?.legal_name || 'Pharmacy Organization',
       organizationGstin: orgRow?.gstin || null,
       organizationCurrency: orgRow?.currency || 'INR',
-      storeId: storeRow.id || storeRow._local_id,
+      storeId: resolvedStorePk,
       storeCode: storeRow.store_code || 'MAIN',
       storeName: storeRow.name || 'Main Pharmacy Store',
       storeGstin: storeRow.gstin_override || orgRow?.gstin || null,

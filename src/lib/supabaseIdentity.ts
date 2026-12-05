@@ -72,7 +72,7 @@ async function publicKey(kid: string): Promise<KeyObject | undefined> {
   return signingKeys.get(kid);
 }
 
-async function verifyLocally(token: string): Promise<SupabaseIdentity | null> {
+export async function verifyLocally(token: string): Promise<SupabaseIdentity | null> {
   const decoded = jwt.decode(token, { complete: true });
   if (!decoded || typeof decoded.payload === 'string') return null;
   const { alg, kid } = decoded.header;
@@ -152,6 +152,11 @@ export function getUserProfile(userId: string): Promise<ProfileResult> {
     .finally(() => profileLoads.delete(userId));
   profileLoads.set(userId, load);
   return load;
+}
+
+export function invalidateUserProfile(userId: string): void {
+  profiles.delete(userId);
+  profileLoads.delete(userId);
 }
 
 /** Test isolation only. */

@@ -1,4 +1,5 @@
 import { SupabaseClient } from '@supabase/supabase-js';
+import { logger } from '../lib/logger';
 
 export async function recalculateImportanceScore(
   customerId: string,
@@ -57,6 +58,6 @@ export async function recalculateImportanceScore(
     }).eq('id', customerId).eq('clinic_id', clinicId);
 
   } catch (err) {
-    console.error('recalculateImportanceScore error:', err);
+    logger.error('recalculateImportanceScore error', { message: err instanceof Error ? err.message : String(err) });
   }
 }
