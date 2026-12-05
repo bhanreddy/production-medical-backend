@@ -8,12 +8,17 @@ if (!['localhost', '127.0.0.1'].includes(target.hostname) || !target.pathname.en
   throw new Error('TEST_DATABASE_URL must name a disposable local *_qa database');
 }
 Object.assign(process.env, {
+  NODE_ENV: process.env.NODE_ENV || 'test',
   DATABASE_URL: target.href,
   LOCAL_DB_PATH: ':memory:',
   DURABLE_RUNTIME: 'postgres',
   DURABLE_RUNTIME_KEY: 'durability-verification',
+  JWT_SECRET: process.env.JWT_SECRET || 'test_secret_for_jwt_testing_1234567890',
+  SUPABASE_URL: process.env.SUPABASE_URL || 'https://test.supabase.co',
+  SUPABASE_SERVICE_ROLE_KEY: process.env.SUPABASE_SERVICE_ROLE_KEY || 'test-service-role-key',
+  SUPABASE_JWT_SECRET: process.env.SUPABASE_JWT_SECRET || 'test-jwt-secret-at-least-32-chars-long',
+  ALLOWED_ORIGINS: process.env.ALLOWED_ORIGINS || 'http://localhost:3000',
 });
-require('dotenv').config({ quiet: true });
 const { withDurableRuntime } = require('../../dist/lib/durableRuntime');
 const db = require('../../dist/local-db');
 const { postgresQuery, beforePostgresCommit, withPostgresTransaction } = require('../../dist/lib/postgresDb');
